@@ -76,6 +76,7 @@ pub async fn run_single_task(
     state: &AppState,
     task_id: &str,
     start_notify_logs: &[String],
+    synced: &mut Option<crate::models::RepoSyncResult>,
 ) -> Result<(), AppError> {
     let task = state.find_task(task_id).await?;
     let (project, task_group) = state.resolve_task_context(&task).await?;
@@ -133,23 +134,6 @@ pub async fn run_single_task(
     info!(task_id, task_name = %task.name, project_name = %project.name, "单任务开始执行");
 
     let settings = state.get_settings().await;
-    if main_repo_dir.exists() {
-        let main_repo_cleanup = git::cleanup_all_changes(&main_repo_dir)
-            .await
-            .map_err(AppError::internal)?;
-        write_log_line(
-            &mut log_file,
-            &format!(
-                "主工程仓库预处理完成: 清理已暂存改动={}, 清理未暂存改动={}, 清理未跟踪文件={}",
-                main_repo_cleanup.had_staged_changes,
-                main_repo_cleanup.had_unstaged_changes,
-                main_repo_cleanup.had_untracked_files,
-            ),
-        )
-        .await?;
-    } else {
-        write_log_line(&mut log_file, "主工程仓库首次同步，跳过未暂存改动清理").await?;
-    }
     let main_repo = git::ensure_repo_synced(
         &main_repo_dir,
         &project.git_url,
@@ -158,6 +142,7 @@ pub async fn run_single_task(
     )
     .await
     .map_err(AppError::internal)?;
+    *synced = Some(main_repo.clone());
     state
         .update_task_runtime(task_id, RuntimeFlushMode::Deferred, |runtime| {
             runtime.progress = 20;
@@ -277,7 +262,7 @@ pub async fn run_single_task(
 
     execute_cocos_build(
         state,
-        task_id,
+        super::cocos::BuildTarget::Formal(task_id),
         &task.name,
         &engine,
         &main_repo.path,

@@ -1,0 +1,241 @@
+{
+  "name": "game-preview",
+  "platform": "web-mobile",
+  "buildPath": "${buildPath}",
+  "debug": true,
+  "md5Cache": false,
+  "skipCompressTexture": false,
+  "sourceMaps": true,
+  "replaceSplashScreen": false,
+  "mainBundleCompressionType": "merge_dep",
+  "mainBundleIsRemote": false,
+  "mergeStartScene": false,
+  "experimentalEraseModules": false,
+  "compressTexture": true,
+  "packAutoAtlas": true,
+  "startScene": "52c658b3-07be-44b8-a416-afe0491e6b93",
+  "scenes": [
+    {
+      "url": "db://assets/casual/casual2048.scene",
+      "uuid": "f348a2bf-255a-4747-a17b-e7438770940b",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/first/first.scene",
+      "uuid": "a7e1642a-1d39-4440-924e-6cf06728ced2",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/scene/login.scene",
+      "uuid": "52c658b3-07be-44b8-a416-afe0491e6b93",
+      "inBundle": false
+    },
+    {
+      "url": "db://assets/resources/scene/SpineTestScene.scene",
+      "uuid": "8e7c05e9-ade8-4e03-99ef-a5fb8b36957a",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/activityPve.scene",
+      "uuid": "9e17f363-1906-4a2b-a562-609503502146",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/angleTrainHouse.scene",
+      "uuid": "90425075-d93a-47b1-9728-c20b01ef6b48",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/arenaActivity.scene",
+      "uuid": "07d8d9d9-9c21-4116-9174-4fa76bcbde57",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/battle.scene",
+      "uuid": "dae4d8ea-afee-4ff8-87c8-eb4abf705544",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/casualBattle.scene",
+      "uuid": "8313e640-a985-4edb-aa59-30ef5ecb1900",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/casualBattleMain.scene",
+      "uuid": "81790679-55d0-4654-ae6f-384bfc671283",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/casualMatch.scene",
+      "uuid": "ec367691-b6c7-4275-a9e7-316e6d640970",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/casualMatchMain.scene",
+      "uuid": "b4eaf4a5-0362-4ec8-9d6f-011f8518a901",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/deadField.scene",
+      "uuid": "0db3024e-56d8-4db2-9874-8d2e671a3165",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/deityTrial.scene",
+      "uuid": "182a045c-e53a-48c7-b579-8df0c3ccf335",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/freedomHall.scene",
+      "uuid": "0333cb88-b1f0-416c-97ec-d8cb6c1fd15b",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/freedomHouse.scene",
+      "uuid": "5243b28b-8538-4bcc-b42d-66045b72bb5a",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/hall.scene",
+      "uuid": "a114360d-9821-480f-820c-cfb51b6997dd",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/house.scene",
+      "uuid": "1fd40b9d-5fbb-4b15-aaf7-d47ec408942b",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/inscription.scene",
+      "uuid": "6a7ed3c7-7f0b-49f9-a2e9-943b53cc2476",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/marry.scene",
+      "uuid": "913a881d-efed-49a3-9eb2-8efd509e8d78",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/masters.scene",
+      "uuid": "5be6c7fc-0e5f-467a-8985-8f23517f26a3",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/mastersVS.scene",
+      "uuid": "8eb42436-a3e2-4945-ae25-99a02f1e4e03",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/mecha.scene",
+      "uuid": "f22fd0e5-b06c-48d7-ac48-930073a64303",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/multiPve.scene",
+      "uuid": "77640805-c338-4e03-9738-72fafe262a82",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/peakMatchBattleField.scene",
+      "uuid": "627c41ed-87a9-4418-8771-d32c1302ab81",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/quadCombat.scene",
+      "uuid": "cc06b4ca-4173-4447-8f68-7c2bad09a856",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/relic.scene",
+      "uuid": "7b02d3a0-119d-4e03-a349-84bd679ebce5",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/rune.scene",
+      "uuid": "cf35c1e9-9a9a-4094-b334-a27acbdc5534",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/singlePve.scene",
+      "uuid": "facc32d0-fbec-49d2-bb6e-efbfea6f2067",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/skyCity.scene",
+      "uuid": "91c4fe82-9935-4429-bfdb-b9d6ad18fff3",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/soulStonePve.scene",
+      "uuid": "b59ed888-05d0-458b-9936-b0d382ac183a",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/throne.scene",
+      "uuid": "8085c4a5-262a-4ad7-8768-cbdd81ff3c3e",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/union.scene",
+      "uuid": "dd9bb639-f404-4777-bb98-a6087518d56a",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/unionLordCity.scene",
+      "uuid": "d482bfa3-e0f4-445d-b31b-dbf7e1d38b86",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/unionLordWar.scene",
+      "uuid": "022403eb-4fe0-4840-a327-3e5489709198",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/unionWar.scene",
+      "uuid": "a8994604-a525-4188-8a6f-61611518167f",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/warship.scene",
+      "uuid": "6edd8eaf-0f25-43df-bb16-1161ccce1c65",
+      "inBundle": true
+    },
+    {
+      "url": "db://assets/resources/scene/warshipExplore.scene",
+      "uuid": "5fecc596-a90f-4dfc-9d0b-3cf407527183",
+      "inBundle": true
+    }
+  ],
+  "outputName": "web-mobile",
+  "packages": {
+    "web-mobile": {
+      "orientation": "auto",
+      "polyfills": {
+        "asyncFunctions": true
+      },
+      "__version__": "1.0.0"
+    },
+    "cocos-service": {
+      "configID": "200179",
+      "services": [],
+      "__version__": "3.0.7"
+    },
+    "cc-obfuscated-3_x": {
+      "BUILD_jsObfus_des_main": "i18n:cc-obfuscated-3_x.build_des.jsObfus_des_main.def",
+      "BUILD_jsObfus_des_child": "i18n:cc-obfuscated-3_x.build_des.jsObfus_des_child.def",
+      "BUILD_bind_defaultJson": "5571b22d-281e-41a6-b064-1a69b785fb0e",
+      "BUILD_ProjSetMoreParams": 0,
+      "BUILD_jsObfus_qrCodes": "https://forum.cocos.org/uploads/default/original/3X/c/9/c9cfb28212173f169fda5e5ec52f02a33ce4b987.jpeg",
+      "__version__": "3.1.5"
+    },
+    "web-mobile-build": {
+      "sdkLinks": [],
+      "channel": "DEV_156",
+      "version": "${version}",
+      "resVersion": "1",
+      "onlineConfigUrl": "${onlineConfigUrl}",
+      "__version__": "1.0.0"
+    }
+  },
+  "__version__": "1.3.2"
+}

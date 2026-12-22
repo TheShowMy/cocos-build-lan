@@ -345,9 +345,14 @@ async fn execute_prep_target(
     .await?;
     write_log_line(log_file, &format!("输入参数: {params_text}")).await?;
 
-    let result = preps::run_prep_project(&prep_project, target.params.clone(), placeholder_context)
-        .await
-        .map_err(AppError::internal)?;
+    let result = preps::run_prep_project(
+        state,
+        &prep_project,
+        target.params.clone(),
+        placeholder_context,
+    )
+    .await
+    .map_err(AppError::internal)?;
 
     write_log_line(log_file, &format!("执行命令: {}", result.command)).await?;
     if !result.stdout.trim().is_empty() {
@@ -429,6 +434,7 @@ mod tests {
             fixed_value,
         };
         let prep_project = PrepProject {
+            runner: Default::default(),
             id: "prep".to_string(),
             name: "配置拉取".to_string(),
             description: String::new(),

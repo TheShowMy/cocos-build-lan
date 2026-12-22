@@ -57,9 +57,23 @@ pub struct PublicSettingsUpdate {
 impl From<&AppSettings> for PublicSettings {
     fn from(value: &AppSettings) -> Self {
         Self {
-            engines: value.engines.clone(),
+            engines: value
+                .engines
+                .iter()
+                .map(|e| Engine {
+                    name: e.name.clone(),
+                    path: String::new(),
+                })
+                .collect(),
             projects: value.projects.clone(),
-            feishu_bots: value.feishu_bots.clone(),
+            feishu_bots: value
+                .feishu_bots
+                .iter()
+                .map(|bot| FeishuBotConfig {
+                    api_key: String::new(),
+                    ..bot.clone()
+                })
+                .collect(),
             package_tasks: value.package_tasks.clone(),
             task_groups: value.task_groups.clone(),
             param_definitions: value.param_definitions.clone(),
@@ -141,6 +155,8 @@ impl Default for Project {
 pub struct GitConfig {
     pub username: String,
     pub password: String,
+    #[serde(default, skip_serializing)]
+    pub origins: Vec<String>,
 }
 
 impl From<cocos_build_lan_contract::GitConfig> for GitConfig {
@@ -148,6 +164,7 @@ impl From<cocos_build_lan_contract::GitConfig> for GitConfig {
         Self {
             username: value.username,
             password: value.password,
+            origins: value.origins,
         }
     }
 }
@@ -155,6 +172,8 @@ impl From<cocos_build_lan_contract::GitConfig> for GitConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FeishuBotConfig {
+    #[serde(default)]
+    pub preview_only: bool,
     pub id: String,
     pub name: String,
     pub api_key: String,
@@ -294,9 +313,20 @@ pub struct PrepParam {
     pub fixed_value: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PrepRunner {
+    #[default]
+    Python,
+    PythonPushAsset,
+    ExportConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepProject {
+    #[serde(default)]
+    pub runner: PrepRunner,
     pub id: String,
     pub name: String,
     pub path: String,
@@ -748,6 +778,8 @@ pub struct PrepProjectExportFile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepProjectExportMeta {
+    #[serde(default)]
+    pub runner: PrepRunner,
     pub name: String,
     #[serde(default)]
     pub description: String,

@@ -220,24 +220,6 @@ async fn run_task_obfuscation_job(state: AppState, task_id: &str) -> Result<(), 
     write_log_line(&mut log_file, &format!("任务开始单独混淆: {}", task.name)).await?;
     let settings = state.get_settings().await;
 
-    if main_repo_dir.exists() {
-        let main_repo_cleanup = git::cleanup_all_changes(&main_repo_dir)
-            .await
-            .map_err(AppError::internal)?;
-        write_log_line(
-            &mut log_file,
-            &format!(
-                "主工程仓库预处理完成: 清理已暂存改动={}, 清理未暂存改动={}, 清理未跟踪文件={}",
-                main_repo_cleanup.had_staged_changes,
-                main_repo_cleanup.had_unstaged_changes,
-                main_repo_cleanup.had_untracked_files,
-            ),
-        )
-        .await?;
-    } else {
-        write_log_line(&mut log_file, "主工程仓库首次同步，跳过未暂存改动清理").await?;
-    }
-
     let main_repo = git::ensure_repo_synced(
         &main_repo_dir,
         &project.git_url,

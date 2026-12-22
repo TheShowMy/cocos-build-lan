@@ -138,7 +138,7 @@ async fn read_log_content(
     Query(query): Query<LogPathQuery>,
 ) -> Result<String, AppError> {
     let path = ensure_log_path(state.data_dir(), &query.path).await?;
-    Ok(fs::read_to_string(path).await?)
+    Ok(crate::services::redact(&state, &fs::read_to_string(path).await?).await)
 }
 
 async fn delete_log(

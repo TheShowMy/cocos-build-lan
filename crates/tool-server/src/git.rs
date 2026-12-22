@@ -40,8 +40,13 @@ pub async fn list_remote_branches(
     git_url: &str,
     git_config: &GitConfig,
 ) -> Result<Vec<String>, AppError> {
-    let output =
-        run_git_with_auth(git_url, git_config, None, ["ls-remote", "--heads", git_url]).await?;
+    let output = run_git_with_auth(
+        git_url,
+        git_config,
+        None,
+        ["ls-remote", "--heads", "--", git_url],
+    )
+    .await?;
     let mut branches = BTreeSet::new();
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -61,6 +66,10 @@ pub async fn ensure_repo_synced(
     git_config: &GitConfig,
     requested_branch: Option<&str>,
 ) -> Result<RepoSyncResult, AppError> {
+    crate::services::export::validate_repo(git_url)?;
+    if let Some(name) = requested_branch {
+        validate_branch(&normalize_branch_name(name)).await?;
+    }
     if repo_dir.exists() && !repo_dir.join(".git").exists() {
         return Err(AppError::validation(format!(
             "目录 {} 已存在，但不是 Git 仓库",
@@ -76,11 +85,14 @@ pub async fn ensure_repo_synced(
         }
         clone_repo(repo_dir, git_url, git_config).await?;
     } else {
+        check_workspace(repo_dir)?;
         ensure_clean_worktree(repo_dir).await?;
+        ensure_no_local_commits(repo_dir).await?;
         run_git_in_repo(repo_dir, ["remote", "set-url", "origin", git_url]).await?;
     }
 
     fetch_repo(repo_dir, git_url, git_config).await?;
+    ensure_no_local_commits(repo_dir).await?;
 
     let branch = match requested_branch {
         Some(branch) => normalize_branch_name(branch),
@@ -95,6 +107,37 @@ pub async fn ensure_repo_synced(
         branch,
         commit,
     })
+}
+
+pub(crate) async fn current_commit_of(dir: &Path, reference: &str) -> Result<String, AppError> {
+    let out = run_git_in_repo(
+        dir,
+        ["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// A detached HEAD is common in the exporter. Protect every local branch too.
+pub(crate) async fn ensure_no_local_commits(repo: &Path) -> Result<(), AppError> {
+    let pending = run_git_in_repo(
+        repo,
+        [
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--branches",
+            "--not",
+            "--remotes",
+        ],
+    )
+    .await?;
+    if !pending.stdout.is_empty() {
+        return Err(AppError::conflict(
+            "存在未推送或无法确认已推送的提交，已保留原件",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn current_branch(repo_dir: &Path) -> Result<String, AppError> {
@@ -116,7 +159,70 @@ pub async fn uncommitted_change_entries(repo_dir: &Path) -> Result<Vec<String>, 
         .collect())
 }
 
+fn check_workspace(repo: &Path) -> Result<(), AppError> {
+    let git = repo.join(".git");
+    if repo.is_symlink()
+        || git.is_symlink()
+        || !git.is_dir()
+        || !git.join("HEAD").is_file()
+        || !git.join("objects").is_dir()
+    {
+        return Err(AppError::conflict(
+            "仓库结构异常，已保留原件，请另建副本核对",
+        ));
+    }
+    if [
+        "index.lock",
+        "HEAD.lock",
+        "config.lock",
+        "packed-refs.lock",
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+    ]
+    .iter()
+    .any(|name| git.join(name).exists())
+    {
+        return Err(AppError::conflict(
+            "仓库正在被占用或仍有未完成的 Git 操作，已保留原件",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_branch(name: &str) -> Result<(), AppError> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name == "HEAD"
+        || !Command::new("git")
+            .args(["check-ref-format", &format!("refs/heads/{name}")])
+            .output()
+            .await?
+            .status
+            .success()
+    {
+        return Err(AppError::validation("Git 分支名称无效"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn cleanup_generated(repo: &RepoSyncResult) -> Result<(), AppError> {
+    check_workspace(&repo.path)?;
+    if current_branch(&repo.path).await? != repo.branch
+        || current_commit(&repo.path).await? != repo.commit
+        || collect_worktree_status(&repo.path)
+            .await?
+            .had_staged_changes
+    {
+        return Err(AppError::conflict("分支、提交或暂存区发生变化，跳过清理"));
+    }
+    cleanup_all_changes(&repo.path).await?;
+    Ok(())
+}
+
 pub async fn cleanup_all_changes(repo_dir: &Path) -> Result<UnstagedCleanupResult, AppError> {
+    check_workspace(repo_dir)?;
     let result = collect_worktree_status(repo_dir).await?;
 
     if result.had_staged_changes || result.had_unstaged_changes {
@@ -236,7 +342,7 @@ async fn clone_repo(
         git_url,
         git_config,
         None,
-        ["clone", git_url, &repo_dir_string],
+        ["clone", "--", git_url, &repo_dir_string],
     )
     .await?;
     run_git_in_repo(repo_dir, ["remote", "set-url", "origin", git_url])
@@ -253,7 +359,7 @@ async fn fetch_repo(
         git_url,
         git_config,
         Some(repo_dir),
-        ["fetch", "--all", "--prune"],
+        ["fetch", "--prune", "origin"],
     )
     .await
     .map(|_| ())
@@ -392,6 +498,10 @@ async fn prepare_branch(
     force_base_from_remote: bool,
 ) -> Result<BranchPrepareResult, AppError> {
     let target_branch = normalize_branch_name(target_branch);
+    validate_branch(&target_branch).await?;
+    if force_base_from_remote {
+        validate_branch(&normalize_branch_name(base_branch)).await?;
+    }
     let previous_branch = current_branch(repo_dir).await?;
     let remote_exists = has_remote_branch(repo_dir, &target_branch).await?;
 
@@ -461,7 +571,10 @@ async fn commit_all_changes(
     current_commit(repo_dir).await
 }
 
-async fn ensure_commit_identity(repo_dir: &Path, git_config: &GitConfig) -> Result<(), AppError> {
+pub(crate) async fn ensure_commit_identity(
+    repo_dir: &Path,
+    git_config: &GitConfig,
+) -> Result<(), AppError> {
     let has_name = run_git_in_repo(repo_dir, ["config", "--get", "user.name"])
         .await
         .is_ok();
@@ -551,7 +664,7 @@ async fn push_current_branch(
     Ok(())
 }
 
-async fn run_git_in_repo(
+pub(crate) async fn run_git_in_repo(
     repo_dir: &Path,
     args: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<std::process::Output, AppError> {
@@ -578,16 +691,29 @@ async fn run_git_in_repo(
     Ok(output)
 }
 
-async fn run_git_with_auth(
+pub(crate) async fn run_git_with_auth(
     git_url: &str,
     git_config: &GitConfig,
     repo_dir: Option<&Path>,
     args: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<std::process::Output, AppError> {
+    crate::services::export::validate_repo(git_url)?;
     let mut command = Command::new("git");
-
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    if git_url.starts_with("http://") || git_url.starts_with("https://") {
+        command.args(["-c", "credential.helper="]);
+    }
+    #[cfg(test)]
+    if std::path::Path::new(git_url).is_absolute() {
+        command.env("GIT_ALLOW_PROTOCOL", "file");
+    }
     if let Some(header) = build_auth_header(git_url, git_config) {
-        command.arg("-c").arg(format!("http.extraHeader={header}"));
+        command.args(["-c", "http.followRedirects=false"]);
+        // Scope authentication to this URL and keep it out of process listings.
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{git_url}.extraHeader"))
+            .env("GIT_CONFIG_VALUE_0", header);
     }
 
     if let Some(repo_dir) = repo_dir {
@@ -615,12 +741,24 @@ async fn run_git_with_auth(
     Ok(output)
 }
 
+pub(crate) fn http_origin(git_url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(git_url).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some()
+        && !git_url.contains(['\\', '*'])
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.origin().ascii_serialization())
+}
+
 fn build_auth_header(git_url: &str, git_config: &GitConfig) -> Option<String> {
     if git_config.username.is_empty() {
         return None;
     }
 
-    if !(git_url.starts_with("http://") || git_url.starts_with("https://")) {
+    if !git_config.origins.contains(&http_origin(git_url)?) {
         return None;
     }
 
@@ -643,6 +781,65 @@ impl From<AppError> for String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn protect_existing_changes_locks_and_local_commits() -> Result<(), AppError> {
+        let tmp = tempfile::tempdir()?;
+        let origin = tmp.path().join("source");
+        std::fs::create_dir(&origin)?;
+        run_git_in_repo(&origin, ["init", "-b", "main"]).await?;
+        let commit = |path| {
+            run_git_in_repo(
+                path,
+                [
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+            )
+        };
+        commit(&origin).await?;
+        let url = origin.to_str().unwrap();
+        let dest = tmp.path().join("work");
+        let config = GitConfig::default();
+        let sync = || ensure_repo_synced(&dest, url, &config, Some("main"));
+        let repo = sync().await?;
+        let file = dest.join("work.txt");
+        std::fs::write(&file, "keep")?;
+        assert!(sync().await.is_err());
+        assert_eq!(std::fs::read_to_string(&file)?, "keep");
+        std::fs::remove_file(&file)?;
+        let lock = dest.join(".git/index.lock");
+        std::fs::write(&lock, "active")?;
+        assert!(sync().await.is_err());
+        assert!(cleanup_generated(&repo).await.is_err());
+        assert_eq!(std::fs::read_to_string(&lock)?, "active");
+        std::fs::remove_file(lock)?;
+        std::fs::write(&file, "generated")?;
+        cleanup_generated(&repo).await?;
+        assert!(!file.exists());
+        commit(&dest).await?;
+        let head = current_commit(&dest).await?;
+        assert!(sync().await.is_err());
+        assert!(cleanup_generated(&repo).await.is_err());
+        assert_eq!(current_commit(&dest).await?, head);
+        assert!(
+            ensure_repo_synced(&dest, "--upload-pack=other", &config, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            ensure_repo_synced(&dest, url, &config, Some("--detach"))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn normalize_branch_name_should_trim_origin_prefix() {
         assert_eq!(normalize_branch_name(" origin/main "), "main");
@@ -654,6 +851,7 @@ mod tests {
         let git_config = GitConfig {
             username: "user@example.com".to_string(),
             password: "token".to_string(),
+            origins: vec!["https://example.com".to_owned()],
         };
 
         assert_eq!(
@@ -663,6 +861,14 @@ mod tests {
                 STANDARD.encode("user@example.com:token")
             ))
         );
+        for url in [
+            "https://example.com.evil/a",
+            "http://example.com/repo.git",
+            "https://example.com:8443/foo",
+            "https://example.com@evil.invalid/foo",
+        ] {
+            assert!(build_auth_header(url, &git_config).is_none());
+        }
         assert_eq!(
             build_auth_header("git@example.com:repo.git", &git_config),
             None

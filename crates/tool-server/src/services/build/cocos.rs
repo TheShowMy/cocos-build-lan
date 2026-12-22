@@ -7,7 +7,7 @@ use std::{
 
 use tokio::{
     fs::File,
-    io::{AsyncBufReadExt, BufReader},
+    io::AsyncReadExt,
     sync::{mpsc, watch},
     task::JoinHandle,
     time::sleep,
@@ -45,11 +45,73 @@ const CRASH_CONTEXT_LINES: usize = 40;
 /// 检测到崩溃关键词后继续读取输出的宽限期，用于捕获 V8 堆溢出的 FATAL ERROR 堆栈。
 const CRASH_GRACE: Duration = Duration::from_secs(5);
 /// 默认附加的 Chromium/Electron 参数：渲染进程崩溃（隐藏窗口，如自动图集）的常见修复项。
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_COCOS_EXTRA_FLAGS: [&str; 2] = ["--no-sandbox", "--disable-gpu"];
+
+#[cfg(target_os = "macos")]
+const DEFAULT_COCOS_EXTRA_FLAGS: [&str; 0] = [];
+
+#[derive(Clone, Copy)]
+pub enum BuildTarget<'a> {
+    Formal(&'a str),
+    Preview(&'a str),
+}
+impl<'a> BuildTarget<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Formal(id) | Self::Preview(id) => id,
+        }
+    }
+    async fn progress(self, state: &AppState, progress: u8, label: &str) -> Result<(), AppError> {
+        match self {
+            Self::Formal(id) => {
+                state
+                    .update_task_runtime(id, RuntimeFlushMode::Deferred, |task| {
+                        task.progress = task.progress.max(progress);
+                        task.step_label = label.to_owned();
+                    })
+                    .await?;
+            }
+            Self::Preview(id) => {
+                crate::services::preview::progress(state, id, progress, label).await?
+            }
+        }
+        Ok(())
+    }
+    async fn log(self, state: &AppState) -> Result<Option<PathBuf>, AppError> {
+        match self {
+            Self::Formal(id) => Ok(state
+                .get_task_runtime(id)
+                .await?
+                .last_log_path
+                .map(PathBuf::from)),
+            Self::Preview(id) => crate::services::preview::log_path(state, id).map(Some),
+        }
+    }
+}
+
+// In Creator 3.8.8 on fast Macs the asset worker can snapshot the plugin
+// list before engine-extends registers the importers (cocos-engine #19250).
+// Restrict the startup barrier to this version and this app's renderer.
+#[cfg(target_os = "macos")]
+fn creator_renderer(executable: &Path) -> Option<PathBuf> {
+    let binary = executable.canonicalize().ok()?;
+    let contents = binary.parent()?.parent()?;
+    let package =
+        std::fs::read(contents.join("Resources/resources/3d/engine/package.json")).ok()?;
+    let package: serde_json::Value = serde_json::from_slice(&package).ok()?;
+    if package["version"] != "3.8.8" {
+        return None;
+    }
+    contents
+        .join("Frameworks/CocosCreator Helper (Renderer).app/Contents/MacOS/CocosCreator Helper (Renderer)")
+        .canonicalize()
+        .ok()
+}
 
 pub async fn execute_cocos_build(
     state: &AppState,
-    task_id: &str,
+    target: BuildTarget<'_>,
     task_name: &str,
     engine: &Engine,
     project_path: &Path,
@@ -58,7 +120,7 @@ pub async fn execute_cocos_build(
 ) -> Result<(), AppError> {
     execute_cocos_build_with_watchdog(
         state,
-        task_id,
+        target,
         task_name,
         engine,
         project_path,
@@ -73,7 +135,7 @@ pub async fn execute_cocos_build(
 #[allow(clippy::too_many_arguments)]
 async fn execute_cocos_build_with_watchdog(
     state: &AppState,
-    task_id: &str,
+    target: BuildTarget<'_>,
     task_name: &str,
     engine: &Engine,
     project_path: &Path,
@@ -82,6 +144,7 @@ async fn execute_cocos_build_with_watchdog(
     stall_kill_after: Duration,
     watchdog_tick: Duration,
 ) -> Result<(), AppError> {
+    let task_id = target.id();
     let executable = resolve_creator_executable(&engine.path)?;
     write_log_line(
         log_file,
@@ -110,11 +173,8 @@ async fn execute_cocos_build_with_watchdog(
         config_path = %config_path.display(),
         "开始执行 Cocos Creator 构建"
     );
-    state
-        .update_task_runtime(task_id, RuntimeFlushMode::Deferred, |task| {
-            task.step_label = "Cocos Creator 构建中".to_owned();
-        })
-        .await?;
+    target.progress(state, 40, "Cocos Creator 构建中").await?;
+    let log_path = target.log(state).await?;
 
     let memory_flags = format!("--max-old-space-size={COCOS_BUILD_MAX_OLD_SPACE_MB}");
     let extra_flags = cocos_extra_flags();
@@ -140,6 +200,10 @@ async fn execute_cocos_build_with_watchdog(
     )
     .await?;
 
+    #[cfg(target_os = "macos")]
+    let mut renderer = creator_renderer(&executable);
+    #[cfg(target_os = "macos")]
+    let mut paused = Vec::new();
     let mut child = command
         .spawn()
         .map_err(|error| AppError::internal(format!("启动 Cocos Creator 失败: {error}")))?;
@@ -153,9 +217,13 @@ async fn execute_cocos_build_with_watchdog(
         .take()
         .ok_or_else(|| AppError::internal("无法读取构建标准错误"))?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let stdout_handle = tokio::spawn(read_stream(stdout, tx.clone()));
-    let stderr_handle = tokio::spawn(read_stream(stderr, tx.clone()));
+    let redactor = std::sync::Arc::new(crate::services::Redactor::for_app(state).await);
+    let (tx, mut rx) = mpsc::channel::<String>(512);
+    let mut lines = Vec::with_capacity(128);
+    let mut written = log_file.metadata().await?.len();
+    let mut status = None;
+    let stdout_handle = tokio::spawn(read_stream(stdout, tx.clone(), redactor.clone()));
+    let stderr_handle = tokio::spawn(read_stream(stderr, tx.clone(), redactor));
     drop(tx);
 
     let mut max_progress = 40u8;
@@ -163,6 +231,8 @@ async fn execute_cocos_build_with_watchdog(
     let mut last_output = Instant::now();
     let mut stall_warned = false;
     let mut abort_reason: Option<String> = None;
+    let mut no_scenes = false;
+    let mut no_scripts = false;
     let mut recent = VecDeque::new();
     loop {
         tokio::select! {
@@ -171,38 +241,61 @@ async fn execute_cocos_build_with_watchdog(
                 write_log_line(log_file, "已终止 Cocos Creator 子进程").await?;
                 return Err(AppError::canceled(format!("任务 {task_name} 已取消")));
             }
-            line = rx.recv() => {
-                match line {
-                    Some(line) => {
-                        write_log_line(log_file, &line).await?;
-                        push_context_line(&mut recent, line.clone());
-                        last_output = Instant::now();
-                        stall_warned = false;
-                        if let Some(keyword) = COCOS_BUILD_CRASH_KEYWORDS
-                            .iter()
-                            .find(|keyword| line.contains(**keyword))
-                        {
-                            abort_reason = Some(format!(
-                                "检测到 Cocos 构建进程崩溃信息（{keyword}），构建终止。Cocos 的「内存不足」提示为通用崩溃文案，真实原因见崩溃前输出。本机内存状态：{}",
-                                memory_status_text()
-                            ));
-                            drain_crash_grace(log_file, &mut rx, &mut recent).await?;
-                            break;
-                        }
-                        if let Some(progress) = extract_cocos_progress(&line) {
-                            let mapped = 40 + ((progress / 100.0) * 55.0).round() as u8;
-                            if mapped > max_progress {
-                                max_progress = mapped.min(95);
-                                state
-                                    .update_task_runtime(task_id, RuntimeFlushMode::Deferred, |task| {
-                                        task.progress = max_progress;
-                                        task.step_label = format!("Cocos Creator 构建中（{}%）", progress.round());
-                                    })
-                                    .await?;
-                            }
+            result=child.wait(), if status.is_none()=>{
+                status=Some(result?);
+                // The parent has exited. Helpers must no longer keep our pipes open.
+                child.terminate();
+            }
+            count = rx.recv_many(&mut lines,128) => {
+                if count==0 {break}
+                last_output=Instant::now();
+                stall_warned=false;
+                let block=lines.join("\n");
+                append_chunk(log_file,log_path.as_deref(),&mut written,&block).await?;
+                for line in lines.drain(..) {
+                    #[cfg(target_os = "macos")]
+                    if let Some(path) = &renderer {
+                        if line.starts_with("[Package] asset-db@") || line.starts_with("[Package] scene@") {
+                            paused.extend(child.pause_helpers(path, Duration::from_secs(3)));
+                        } else if line.starts_with("[Package] engine-extends@") {
+                            paused.clear();
+                            renderer = None;
                         }
                     }
-                    None => break,
+                    // Creator can return 0 after failing to load a custom engine,
+                    // or 36 with no game data when its importers did not start.
+                    no_scenes |= line.trim_end().ends_with("Number of all scenes: 0");
+                    no_scripts |= line.trim_end().ends_with("Number of all scripts: 0");
+                    let failure = if line.contains("Compile engine failed, Do you want to restart with the built-in engine?") {
+                        Some("自定义引擎编译失败，请核对依赖和引擎版本")
+                    } else if (no_scenes && no_scripts)
+                        || line.contains("[Assets] Init asset worker failed!")
+                        || line.contains("[Assets] preload engine failed!")
+                    {
+                        Some("Creator 资源导入异常，请检查自定义引擎和场景的 .meta 文件")
+                    } else {
+                        None
+                    };
+                    if let Some(message) = failure {
+                        terminate_build_child(&mut child, stdout_handle, stderr_handle).await;
+                        write_log_line(log_file, message).await?;
+                        return Err(AppError::internal(message));
+                    }
+                    if let Some(keyword)=COCOS_BUILD_CRASH_KEYWORDS.iter().find(|keyword|line.contains(**keyword)){
+                        abort_reason=Some(format!("检测到 Cocos 构建进程崩溃信息（{keyword}），构建终止。当前内存状态：{}",memory_status_text()));
+                    }
+                    if let Some(progress)=extract_cocos_progress(&line) {
+                        let mapped=40+((progress/100.0)*55.0).round() as u8;
+                        if mapped>max_progress{
+                            max_progress=mapped.min(95);
+                            target.progress(state,max_progress,&format!("Cocos Creator 构建中（{}%）",progress.round())).await?;
+                        }
+                    }
+                    push_context_line(&mut recent,line);
+                }
+                if abort_reason.is_some(){
+                    drain_crash_grace(log_file,&mut rx,&mut recent).await?;
+                    break
                 }
             }
             _ = sleep(watchdog_tick) => {
@@ -237,15 +330,22 @@ async fn execute_cocos_build_with_watchdog(
         return Err(AppError::internal(message));
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|error| AppError::internal(format!("等待 Cocos Creator 进程结束失败: {error}")))?;
+    let status = match status {
+        Some(exit) => exit,
+        None => tokio::select! {
+            result=child.wait()=>result?,
+            _=wait_for_cancellation(&mut cancellation)=>return Err(AppError::canceled("已取消构建")),
+            _=sleep(stall_kill_after)=>return Err(AppError::internal("Cocos 输出关闭后仍未退出")),
+        },
+    };
     let _ = stdout_handle.await;
     let _ = stderr_handle.await;
 
     let exit_code = status.code().unwrap_or(-1);
-    if !status.success() && exit_code != 32 && exit_code != 36 {
+    if !status.success()
+        && exit_code != 36
+        && (exit_code != 32 || matches!(target, BuildTarget::Preview(_)))
+    {
         return Err(AppError::internal(format!(
             "任务 {task_name} 构建失败，退出码: {exit_code}。本机内存状态：{}",
             memory_status_text()
@@ -259,21 +359,14 @@ async fn execute_cocos_build_with_watchdog(
         write_log_line(log_file, "Cocos Creator 返回退出码 32，按配置忽略并继续").await?;
     }
 
-    state
-        .update_task_runtime(task_id, RuntimeFlushMode::Deferred, |task| {
-            if task.progress < 95 {
-                task.progress = 95;
-            }
-            task.step_label = "Cocos Creator 构建完成".to_owned();
-        })
-        .await?;
+    target.progress(state, 95, "Cocos Creator 构建完成").await?;
     info!(task_id, exit_code, "Cocos Creator 构建结束");
 
     Ok(())
 }
 
 /// 终止构建子进程：Windows 下连进程树一起杀（防止孙进程持有输出管道导致排空卡死），
-/// 非 Windows 回退为直接终止；所有等待都带超时，保证取消/失败路径能尽快返回。
+/// macOS 终止受管进程组。所有等待都带超时，保证取消和失败路径能尽快返回。
 async fn terminate_build_child(
     child: &mut crate::process::Child,
     stdout_handle: JoinHandle<()>,
@@ -348,13 +441,62 @@ async fn wait_for_cancellation(receiver: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+
+async fn append_chunk(
+    file: &mut File,
+    path: Option<&Path>,
+    bytes: &mut u64,
+    block: &str,
+) -> Result<(), AppError> {
+    if *bytes >= ROTATE_BYTES
+        && let Some(path) = path
+    {
+        let previous = path.with_extension("log.1");
+        if previous.exists() {
+            tokio::fs::rename(&previous, path.with_extension("log.2")).await?;
+        }
+        tokio::fs::rename(path, &previous).await?;
+        *file = File::create(path).await?;
+        *bytes = 0;
+    }
+    write_log_line(file, block).await?;
+    *bytes += block.len() as u64 + 1;
+    Ok(())
+}
+
 async fn read_stream(
-    stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    tx: mpsc::UnboundedSender<String>,
+    mut stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    tx: mpsc::Sender<String>,
+    redactor: std::sync::Arc<crate::services::Redactor>,
 ) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let _ = tx.send(line);
+    let mut buf = [0u8; 16384];
+    let mut line = Vec::new();
+    while let Ok(n) = stream.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        for part in buf[..n].split_inclusive(|b| *b == b'\n') {
+            line.extend_from_slice(part);
+            if line.ends_with(b"\n") || line.len() >= 65536 {
+                if tx
+                    .send(
+                        redactor
+                            .clean(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                line.clear();
+            }
+        }
+    }
+    if !line.is_empty() {
+        let _ = tx
+            .send(redactor.clean(&String::from_utf8_lossy(&line)))
+            .await;
     }
 }
 
@@ -380,7 +522,7 @@ fn abort_message(reason: &str, recent: &VecDeque<String>) -> String {
 /// 检测到崩溃关键词后继续读取一段宽限期，捕获 V8 堆溢出的 FATAL ERROR 堆栈等后续输出。
 async fn drain_crash_grace(
     log_file: &mut File,
-    rx: &mut mpsc::UnboundedReceiver<String>,
+    rx: &mut mpsc::Receiver<String>,
     recent: &mut VecDeque<String>,
 ) -> Result<(), AppError> {
     write_log_line(
@@ -408,6 +550,7 @@ async fn drain_crash_grace(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn pe_machine(bytes: &[u8]) -> Option<u16> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return None;
@@ -481,12 +624,15 @@ fn parse_percent_after(line: &str, needle: &str) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    #[cfg(windows)]
     use crate::models::{AppSettings, PackageTask};
 
     use super::*;
 
+    #[cfg(windows)]
     fn temp_test_dir(name: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -508,6 +654,74 @@ mod tests {
     fn crash_keyword_list_should_include_heap_oom_markers() {
         assert!(COCOS_BUILD_CRASH_KEYWORDS.contains(&"FATAL ERROR"));
         assert!(COCOS_BUILD_CRASH_KEYWORDS.contains(&"heap out of memory"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn creator_asset_failure_takes_precedence_over_success_exit() -> Result<(), AppError> {
+        use crate::models::{AppSettings, PackageTask};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let state = AppState::load(dir.join("state")).await;
+        state
+            .save_settings(AppSettings {
+                package_tasks: vec![PackageTask {
+                    id: "probe".into(),
+                    name: "引擎测试".into(),
+                    build_args_json: "{}".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await?;
+        let exe = dir.join("creator");
+        let engine = Engine {
+            name: "fixture".into(),
+            path: exe.to_string_lossy().into_owned(),
+        };
+        for (output, code, expected) in [
+            (
+                "Number of all scenes: 1\nNumber of all scripts: 0",
+                36,
+                None,
+            ),
+            (
+                "Error: Compile engine failed, Do you want to restart with the built-in engine?",
+                0,
+                Some("引擎编译"),
+            ),
+            (
+                "Error: [Assets] Init asset worker failed!",
+                0,
+                Some("资源导入"),
+            ),
+            (
+                "debug: Number of all scenes: 0\ndebug: Number of all scripts: 0",
+                36,
+                Some("资源导入"),
+            ),
+        ] {
+            std::fs::write(&exe, format!("#!/bin/sh\necho '{output}'\nexit {code}\n"))?;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+            let mut log = File::create(dir.join("test.log")).await?;
+            let result = execute_cocos_build(
+                &state,
+                BuildTarget::Formal("probe"),
+                "引擎测试",
+                &engine,
+                dir,
+                &dir.join("config.json"),
+                &mut log,
+            )
+            .await;
+            match expected {
+                Some(text) => assert!(result.unwrap_err().message().contains(text)),
+                None => result?,
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -540,18 +754,9 @@ mod tests {
 
     #[test]
     fn extra_flags_should_default_and_allow_env_override() {
-        assert_eq!(
-            parse_extra_flags(None),
-            vec!["--no-sandbox".to_owned(), "--disable-gpu".to_owned()]
-        );
-        assert_eq!(
-            parse_extra_flags(Some("")),
-            vec!["--no-sandbox", "--disable-gpu"]
-        );
-        assert_eq!(
-            parse_extra_flags(Some("   ")),
-            vec!["--no-sandbox", "--disable-gpu"]
-        );
+        for value in [None, Some(""), Some("   ")] {
+            assert_eq!(parse_extra_flags(value), DEFAULT_COCOS_EXTRA_FLAGS);
+        }
         assert_eq!(
             parse_extra_flags(Some("--no-sandbox --disable-gpu-compositing")),
             vec![
@@ -580,6 +785,43 @@ mod tests {
         assert_eq!(pe_machine(&fake_pe(0x014c)), Some(0x014c));
         assert_eq!(pe_machine(&fake_pe(0x014c)[..0x3c]), None);
         assert_eq!(pe_machine(b"not a pe file"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn log_flood_rotates_and_drains_final_error_after_process_exit() -> Result<(), AppError> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::load(dir.path().to_owned()).await;
+        let path = dir.path().join("build.log");
+        let mut file = File::create(&path).await?;
+        let mut bytes = 0;
+        let mut count = 0;
+        let mut child = Command::new("/usr/bin/awk")
+            .arg(r#"BEGIN{ for(i=1;i<=70000;i++) printf "%04d %0400d\n", i, i; print "last-error" }"#)
+            .stdout(std::process::Stdio::piped()).spawn()?;
+        let (tx, mut rx) = mpsc::channel(512);
+        let redactor = std::sync::Arc::new(crate::services::Redactor::for_app(&state).await);
+        let reader = tokio::spawn(read_stream(child.stdout.take().unwrap(), tx, redactor));
+        let mut lines = Vec::with_capacity(128);
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while rx.recv_many(&mut lines, 128).await != 0 {
+                append_chunk(&mut file, Some(&path), &mut bytes, &lines.join("\n"))
+                    .await
+                    .unwrap();
+                count += lines.len();
+                lines.clear();
+            }
+            assert!(child.wait().await.unwrap().success());
+            reader.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(count, 70_001);
+        assert!(std::fs::read_to_string(&path)?.ends_with("last-error\n"));
+        assert!(path.with_extension("log.1").metadata()?.len() >= ROTATE_BYTES);
+        assert!(path.with_extension("log.2").metadata()?.len() >= ROTATE_BYTES);
+        assert!(!path.with_extension("log.3").exists());
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -625,7 +867,7 @@ mod tests {
                 .expect("create log file");
             let result = execute_cocos_build_with_watchdog(
                 &state,
-                "task_test",
+                BuildTarget::Formal("task_test"),
                 "测试任务",
                 &Engine {
                     name: "fake".to_owned(),
@@ -750,7 +992,7 @@ mod tests {
                     .expect("create log file");
                 execute_cocos_build_with_watchdog(
                     &state_for_build,
-                    "task_cancel",
+                    BuildTarget::Formal("task_cancel"),
                     "取消任务",
                     &Engine {
                         name: "fake".to_owned(),

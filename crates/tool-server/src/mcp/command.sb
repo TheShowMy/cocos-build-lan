@@ -1,0 +1,8 @@
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow file-read-metadata sysctl-read)
+(allow process-exec file-read* file-map-executable (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec") (subpath "/usr/share") (subpath "/System/Library") (subpath (param "TOOLS")) (subpath "/usr/sbin"))
+(allow file-read* (subpath (param "ROOT")) (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal "/private/etc/localtime"))
+(allow file-write* (literal "/dev/null"))
+(allow process-fork)

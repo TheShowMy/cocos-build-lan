@@ -16,6 +16,7 @@ struct MachineSettings {
     lan_port: u16,
     active_port: u16,
     git_username: String,
+    git_origins: Vec<String>,
     git_credentials_configured: bool,
     workspace_root: String,
 }
@@ -24,6 +25,7 @@ struct MachineSettings {
 struct MachineUpdate {
     lan_port: u16,
     git_username: String,
+    git_origins: Vec<String>,
     git_password: Option<String>,
     clear_git_password: bool,
     workspace_root: String,
@@ -45,6 +47,7 @@ pub fn ServiceSettings(can_manage: bool, on_saved: EventHandler<()>) -> Element 
     let mut current = use_signal(MachineSettings::default);
     let mut port = use_signal(String::new);
     let mut username = use_signal(String::new);
+    let mut origins = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut clear_password = use_signal(|| false);
     let mut workspace = use_signal(String::new);
@@ -59,6 +62,7 @@ pub fn ServiceSettings(can_manage: bool, on_saved: EventHandler<()>) -> Element 
                     Ok(value) => {
                         port.set(value.lan_port.to_string());
                         username.set(value.git_username.clone());
+                        origins.set(value.git_origins.join(" "));
                         workspace.set(value.workspace_root.clone());
                         current.set(value);
                         loaded.set(true);
@@ -107,6 +111,10 @@ pub fn ServiceSettings(can_manage: bool, on_saved: EventHandler<()>) -> Element 
                 div { class: "section-heading section-heading--sub", id: "sec-git", strong { "Git 凭据" }
                     span { class: if current().git_credentials_configured { "tag tag--ok" } else { "tag tag--warn" }, if current().git_credentials_configured { "已配置" } else { "未配置" } }
                 }
+                div { class: "field", label { class: "field__label", "允许使用凭据的 Git 服务" }
+                    input { class: "input input--mono", value: "{origins}", placeholder: "https://git.example.com", oninput: move |event| origins.set(event.value()) }
+                    p { class: "hint", "填写协议、主机和可选端口。多个地址用空格分隔，其他服务只使用匿名访问。" }
+                }
                 div { class: "field", label { class: "field__label", "Git 用户名" } input { class: "input", autocomplete: "username", value: "{username}", oninput: move |event| username.set(event.value()) } }
                 div { class: "field", label { class: "field__label", "Git Token / 密码" } input { class: "input", r#type: "password", autocomplete: "new-password", placeholder: "留空保留已有凭据", value: "{password}", oninput: move |event| password.set(event.value()) } }
                 label { class: "hint", input { r#type: "checkbox", checked: clear_password(), onchange: move |event| clear_password.set(event.checked()) } "清除已保存的 Git Token / 密码" }
@@ -114,7 +122,7 @@ pub fn ServiceSettings(can_manage: bool, on_saved: EventHandler<()>) -> Element 
                     button { class: "btn btn--primary", disabled: busy() || picking(), onclick: move |_| {
                         let Ok(lan_port) = port().parse::<u16>() else { context.error("端口必须在 1 到 65535 之间"); return; };
                         if lan_port == 0 { context.error("端口必须在 1 到 65535 之间"); return; }
-                        let update = MachineUpdate { lan_port, git_username: username(), git_password: (!password().is_empty()).then(&*password), clear_git_password: clear_password(), workspace_root: workspace().trim().to_string() };
+                        let update = MachineUpdate { lan_port, git_username: username(), git_origins: origins().split_whitespace().map(String::from).collect(), git_password: (!password().is_empty()).then(&*password), clear_git_password: clear_password(), workspace_root: workspace().trim().to_string() };
                         if update.workspace_root != current().workspace_root { pending.set(Some(update)); } else { save(update); }
                     }, if busy() { "保存中…" } else { "保存服务设置" } }
                 }

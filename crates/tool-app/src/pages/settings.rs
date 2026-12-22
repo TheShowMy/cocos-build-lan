@@ -48,7 +48,17 @@ pub fn Settings() -> Element {
                 can_manage.set(access.can_manage_machine);
             }
             match api::get::<PublicSettings>("/api/settings").await {
-                Ok(value) => {
+                Ok(mut value) => {
+                    if can_manage() {
+                        match api::get::<Vec<Engine>>("/api/local/engines").await {
+                            Ok(engines) => value.engines = engines,
+                            Err(reason) => {
+                                error.set(reason);
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
                     settings.set(value);
                     error.set(String::new());
                 }
@@ -131,7 +141,7 @@ pub fn Settings() -> Element {
 
                 section { class: "settings-section", id: "sec-feishu",
                     div { class: "section-heading", strong { "飞书机器人" } span { class: "spacer" } button { class: "btn btn--sm", onclick: move |_| bot_editor.set(Some(FeishuBot::default())), Icon { width: 14, height: 14, icon: LdPlus } "添加机器人" } }
-                    p { class: "section-copy", "所有机器人接收固定的构建开始、失败和完成通知。" }
+                    p { class: "section-copy", "正式构建通知会发给未勾选「仅预览」的机器人。预览通知在游戏预览页单独选择。" }
                     if settings().feishu_bots.is_empty() {
                         div { class: "empty-inline", "未配置飞书机器人" }
                     } else {
@@ -183,7 +193,7 @@ pub fn Settings() -> Element {
         if let Some((original, value)) = param_editor() { ParamEditor { value, saving: param_saving(), error: param_error(), on_cancel: move |_| { if !param_saving() { param_editor.set(None); param_error.set(String::new()); } }, on_save: move |definition: ParamDefinition| { let mut next = settings(); if let Some(original) = &original { if let Some(slot) = next.param_definitions.iter_mut().find(|item| item.key == *original) { *slot = definition; } } else { next.param_definitions.push(definition); }
         if param_saving() { return; } param_saving.set(true); param_error.set(String::new()); spawn(async move {
             match api::put::<PublicSettings, _>("/api/settings", &PublicSettingsUpdate::from(&next)).await {
-                Ok(saved) => { settings.set(saved); param_editor.set(None); context.success("参数已保存"); },
+                Ok(mut saved) => { saved.engines = settings().engines; settings.set(saved); param_editor.set(None); context.success("参数已保存"); },
                 Err(error) => { param_error.set(error.clone()); context.error(error); }
             }
             param_saving.set(false);
@@ -273,7 +283,7 @@ fn EngineEditor(
     rsx! { ModalFrame { title: "引擎配置".to_owned(), on_cancel,
         div { class: "field", label { class: "field__label", "引擎名称" } input { class: "input", value: "{draft().name}", oninput: move |event| draft.write().name = event.value() } }
         div { class: "field", label { class: "field__label", "部署机路径" } input { class: "input input--mono", placeholder: "例如 C:\\ProgramData\\cocos\\Creator\\3.8.5", value: "{draft().path}", oninput: move |event| draft.write().path = event.value() } p { class: "hint", "填写部署机器上的实际 Cocos Creator 路径。" } }
-        button { class: "btn", disabled: picking(), onclick: move |_| { picking.set(true); spawn(async move { match pick_path("engine").await { Ok(Some(path)) => draft.write().path = path, Ok(None) => {}, Err(error) => context.error(error) } picking.set(false); }); }, if picking() { "选择中…" } else { "选择 CocosCreator.exe…" } }
+        button { class: "btn", disabled: picking(), onclick: move |_| { picking.set(true); spawn(async move { match pick_path("engine").await { Ok(Some(path)) => draft.write().path = path, Ok(None) => {}, Err(error) => context.error(error) } picking.set(false); }); }, if picking() { "选择中…" } else { "选择 Cocos Creator…" } }
         div { class: "drawer__foot", button { class: "btn", onclick: move |event| on_cancel.call(event), "取消" } button { class: "btn btn--primary", disabled: draft().name.trim().is_empty() || draft().path.trim().is_empty(), onclick: move |_| on_save.call(draft()), "保存" } }
     } }
 }
@@ -304,8 +314,9 @@ fn BotEditor(
     let mut draft = use_signal(|| value);
     rsx! { ModalFrame { title: "飞书机器人".to_owned(), on_cancel,
         div { class: "field", label { class: "field__label", "机器人名称" } input { class: "input", value: "{draft().name}", oninput: move |event| draft.write().name = event.value() } }
-        div { class: "field", label { class: "field__label", "Webhook 地址" } input { class: "input input--mono", placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...", value: "{draft().api_key}", oninput: move |event| draft.write().api_key = event.value() } }
-        div { class: "drawer__foot", button { class: "btn", onclick: move |event| on_cancel.call(event), "取消" } button { class: "btn btn--primary", disabled: draft().name.trim().is_empty() || draft().api_key.trim().is_empty(), onclick: move |_| on_save.call(draft()), "保存" } }
+        label { input { r#type:"checkbox", checked:draft().preview_only, onchange:move|event|draft.write().preview_only=event.checked() } " 仅预览，不接收正式构建通知" }
+        div { class: "field", label { class: "field__label", "Webhook 地址" } input { class: "input input--mono", r#type: "password", placeholder: if draft().id.is_empty() { "https://open.feishu.cn/open-apis/bot/v2/hook/..." } else { "留空保留现有 Webhook" }, value: "{draft().api_key}", oninput: move |event| draft.write().api_key = event.value() } }
+        div { class: "drawer__foot", button { class: "btn", onclick: move |event| on_cancel.call(event), "取消" } button { class: "btn btn--primary", disabled: draft().name.trim().is_empty() || (draft().id.is_empty() && draft().api_key.trim().is_empty()), onclick: move |_| on_save.call(draft()), "保存" } }
     } }
 }
 
@@ -336,7 +347,11 @@ fn ParamEditor(
 }
 
 #[component]
-fn ModalFrame(title: String, on_cancel: EventHandler<MouseEvent>, children: Element) -> Element {
+pub(super) fn ModalFrame(
+    title: String,
+    on_cancel: EventHandler<MouseEvent>,
+    children: Element,
+) -> Element {
     rsx! { div { class: "overlay is-open", onclick: move |event| on_cancel.call(event) } section { class: "modal modal--sm is-open", role: "dialog", "aria-modal": "true", "aria-label": title.clone(), div { class: "drawer__head", "{title}" span { class: "spacer" } button { class: "btn btn--ghost btn--icon", onclick: move |event| on_cancel.call(event), Icon { width: 17, height: 17, icon: LdX } } } div { class: "drawer__body", {children} } } }
 }
 
@@ -345,7 +360,8 @@ fn save_settings(next: PublicSettings, mut signal: Signal<PublicSettings>, conte
         match api::put::<PublicSettings, _>("/api/settings", &PublicSettingsUpdate::from(&next))
             .await
         {
-            Ok(saved) => {
+            Ok(mut saved) => {
+                saved.engines = signal().engines;
                 signal.set(saved);
                 context.success("设置已保存");
             }

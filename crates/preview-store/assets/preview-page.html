@@ -1,0 +1,1231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ENV_NAME}} - 预览</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 100vw; height: 100vh;
+      background: #0a0c10;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Noto Sans SC", sans-serif;
+      color: #f0f4f8;
+    }
+
+    /* 顶部工具栏 */
+    #toolbar {
+      height: 44px;
+      background: rgba(20, 22, 30, 0.95);
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 14px;
+      flex-shrink: 0;
+      user-select: none;
+      overflow-x: auto;
+      overflow-y: hidden;
+      scrollbar-width: thin;
+    }
+    #toolbar > * { flex-shrink: 0; }
+
+    #toolbar .logo {
+      font-size: 12px; font-weight: 700; color: #34c2e3; margin-right: 6px;
+    }
+
+    .toolbar-sep {
+      width: 1px; height: 20px; background: rgba(255,255,255,0.08);
+    }
+
+    /* 模式切换 */
+    .mode-group {
+      display: flex; gap: 0; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; overflow: hidden;
+    }
+    .mode-btn {
+      padding: 5px 12px; border: none; background: transparent; color: #9aa3b2;
+      font-size: 11px; cursor: pointer; transition: all 0.15s ease;
+    }
+    .mode-btn:hover { color: #f0f4f8; }
+    .mode-btn.active { background: rgba(52,194,227,0.15); color: #34c2e3; }
+
+    /* 分辨率选择 */
+    .res-select {
+      padding: 5px 10px; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+      background: rgba(0,0,0,0.3); color: #f0f4f8; font-size: 11px; outline: none; cursor: pointer;
+    }
+    .res-select:focus { border-color: #34c2e3; }
+    .res-select option { background: #0a0c10; color: #f0f4f8; }
+
+    .dim-input {
+      width: 66px; padding: 5px 8px; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+      background: rgba(0,0,0,0.3); color: #f0f4f8; font-size: 11px; outline: none;
+    }
+    .dim-input:focus { border-color: #34c2e3; }
+    .dim-x { color: #6b7280; font-size: 11px; }
+
+    .apply-btn {
+      padding: 5px 12px; border: none; border-radius: 6px;
+      background: linear-gradient(135deg, #34c2e3, #5ee7ff); color: #0a0c10;
+      font-size: 11px; font-weight: 700; cursor: pointer; transition: opacity 0.15s ease;
+    }
+    .apply-btn:hover { opacity: 0.9; }
+    .apply-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .action-btn {
+      padding: 5px 12px; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+      background: rgba(255,255,255,0.04); color: #9aa3b2; font-size: 11px; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .action-btn:hover { background: rgba(255,255,255,0.08); color: #f0f4f8; }
+    .action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .size-label {
+      font-size: 11px; color: #6b7280; font-family: Menlo, Monaco, "Courier New", monospace; margin-left: auto;
+    }
+
+    /* 构建进度条 */
+    #build-progress {
+      display: flex; align-items: center; gap: 8px;
+      margin-left: auto; margin-right: 8px;
+    }
+    #build-progress-bar-wrap {
+      width: 120px; height: 6px; background: rgba(255,255,255,0.08);
+      border-radius: 3px; overflow: hidden;
+    }
+    #build-progress-bar {
+      width: 0%; height: 100%; background: linear-gradient(90deg, #34c2e3, #5ee7ff);
+      border-radius: 3px; transition: width 0.3s ease;
+    }
+    #build-progress-text {
+      font-size: 10px; color: #9aa3b2; white-space: nowrap;
+    }
+    #build-progress-text.done { color: #4ade80; }
+    #build-progress-text.error { color: #f87171; }
+
+    #sync-warnings { display: flex; align-items: center; gap: 6px; }
+    .sync-warning {
+      display: none; padding: 3px 7px; border: 1px solid rgba(250, 204, 21, 0.28);
+      border-radius: 4px; background: rgba(250, 204, 21, 0.08); color: #facc15;
+      font-size: 10px; white-space: nowrap;
+    }
+    .sync-warning.visible { display: inline-flex; }
+
+    /* 主区域 */
+    #main {
+      position: relative; flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    }
+
+    /* 预览框 */
+    #preview-box {
+      position: absolute;
+      background: #000;
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+      display: flex; flex-direction: column;
+    }
+
+    #preview-frame {
+      flex: 1; width: 100%; height: 100%; border: none; display: block;
+    }
+
+    /* 调整手柄 */
+    #resize-handle {
+      position: absolute; right: 0; bottom: 0; width: 14px; height: 14px;
+      cursor: nwse-resize; z-index: 10;
+    }
+    #resize-handle::before {
+      content: ""; position: absolute; right: 3px; bottom: 3px;
+      width: 6px; height: 6px; border-right: 2px solid rgba(255,255,255,0.25); border-bottom: 2px solid rgba(255,255,255,0.25);
+    }
+    #resize-handle:hover::before { border-color: #34c2e3; }
+
+    /* 拖拽条 */
+    #drag-bar {
+      position: absolute; left: 0; right: 14px; top: 0; height: 6px; cursor: move; z-index: 10;
+    }
+
+    /* 状态提示 */
+    #status-toast {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%) translateY(60px);
+      padding: 8px 18px; border-radius: 8px; background: rgba(20,22,30,0.95);
+      border: 1px solid rgba(255,255,255,0.08); color: #9aa3b2; font-size: 12px;
+      transition: transform 0.3s ease; z-index: 1000; pointer-events: none;
+    }
+    #status-toast.show { transform: translateX(-50%) translateY(0); }
+
+    /* 节点检查器面板 */
+    #node-panel {
+      position: fixed; left: 0; top: 44px; bottom: 0; width: 300px;
+      background: rgba(15, 17, 24, 0.97);
+      border-right: 1px solid rgba(255,255,255,0.06);
+      display: flex; flex-direction: column;
+      z-index: 500; transition: transform 0.25s ease;
+      transform: translateX(0);
+    }
+    #node-panel.collapsed { transform: translateX(-300px); }
+    #node-panel-backdrop { display: none; }
+
+    #node-panel-header {
+      height: 36px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px; border-bottom: 1px solid rgba(255,255,255,0.06);
+      flex-shrink: 0; user-select: none;
+    }
+    #node-panel-header span { font-size: 12px; font-weight: 700; color: #f0f4f8; }
+    #node-panel-toggle {
+      position: fixed; left: 0; top: 50%; transform: translateY(-50%);
+      width: 20px; height: 60px; background: rgba(20,22,30,0.95);
+      border: 1px solid rgba(255,255,255,0.08); border-left: none;
+      border-radius: 0 6px 6px 0; color: #9aa3b2; font-size: 10px;
+      cursor: pointer; z-index: 501; display: flex; align-items: center; justify-content: center;
+      transition: left 0.25s ease;
+    }
+    #node-panel-toggle.open { left: 300px; }
+    #node-panel-toggle:hover { color: #f0f4f8; }
+
+    #node-search {
+      padding: 8px 12px; border: none; border-bottom: 1px solid rgba(255,255,255,0.06);
+      background: rgba(0,0,0,0.3); color: #f0f4f8; font-size: 12px; outline: none;
+    }
+    #node-search::placeholder { color: #6b7280; }
+    #node-search:focus { background: rgba(0,0,0,0.5); }
+
+    #node-tree {
+      flex: 1; overflow: auto; padding: 6px 0; font-size: 12px;
+    }
+    .tree-item { user-select: none; }
+    .tree-row {
+      display: flex; align-items: center; gap: 4px;
+      padding: 3px 12px; cursor: pointer; color: #9aa3b2;
+      transition: background 0.1s ease;
+    }
+    .tree-row:hover { background: rgba(255,255,255,0.04); color: #f0f4f8; }
+    .tree-row.selected { background: rgba(52,194,227,0.12); color: #34c2e3; }
+    .tree-toggle {
+      width: 14px; height: 14px; display: flex; align-items: center; justify-content: center;
+      font-size: 9px; color: #6b7280; cursor: pointer; flex-shrink: 0;
+    }
+    .tree-toggle:hover { color: #f0f4f8; }
+    .tree-children { display: none; }
+    .tree-children.expanded { display: block; }
+    .tree-icon { font-size: 10px; flex-shrink: 0; }
+    .tree-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tree-name.inactive { opacity: 0.5; }
+
+    #node-details {
+      max-height: 45%; overflow-y: auto; overflow-x: hidden;
+      border-top: 1px solid rgba(255,255,255,0.06);
+      padding: 10px 12px; font-size: 12px;
+    }
+    .detail-card {
+      background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 6px; padding: 10px; margin-bottom: 10px;
+    }
+    .detail-title {
+      font-size: 12px; font-weight: 700; color: #f0f4f8; margin-bottom: 8px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .detail-title label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .form-row {
+      display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
+    }
+    .form-row label {
+      width: 55px; flex-shrink: 0; color: #6b7280; font-size: 11px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .field-input {
+      flex: 1; min-width: 0; padding: 4px 8px; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 4px; background: rgba(0,0,0,0.3); color: #f0f4f8;
+      font-size: 11px; outline: none; font-family: Menlo, Monaco, monospace;
+    }
+    .field-input:focus { border-color: #34c2e3; }
+    .field-input[type="color"] { padding: 2px 4px; height: 24px; }
+    .field-input[type="checkbox"] { width: 16px; height: 16px; flex: none; }
+    textarea.field-input { resize: vertical; min-height: 40px; font-family: inherit; }
+    .vector-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .vector-row label { width: 55px; color: #6b7280; font-size: 11px; flex-shrink: 0; }
+    .vector-row .field-input { flex: 1; }
+    .mini-btn {
+      padding: 3px 8px; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px;
+      background: rgba(255,255,255,0.04); color: #9aa3b2; font-size: 10px;
+      cursor: pointer; transition: all 0.15s ease;
+    }
+    .mini-btn:hover { background: rgba(255,255,255,0.08); color: #f0f4f8; }
+    .props-mini { color: #6b7280; font-size: 10px; margin-top: 6px; }
+
+    .node-panel-actions {
+      display: flex; gap: 6px; padding: 8px 12px;
+      border-top: 1px solid rgba(255,255,255,0.06); flex-shrink: 0;
+    }
+    .node-panel-actions .action-btn { flex: 1; font-size: 11px; padding: 5px 8px; }
+
+    /* 主区域偏移 */
+    #main.with-panel { margin-left: 300px; }
+    #connection { font-size: 12px; white-space: nowrap; }
+    #build-progress:has(#connection:not(:empty)) #build-progress-bar-wrap,
+    #build-progress:has(#connection:not(:empty)) #build-progress-text { display: none; }
+    @media (max-width: 1380px) {
+      #toolbar { gap: 8px; padding: 0 10px; }
+      .mode-btn, .action-btn, .apply-btn { padding-inline: 8px; }
+      #build-progress-bar-wrap { width: 66px; }
+      .res-select { max-width: 162px; }
+    }
+
+    @media (max-width: 640px) {
+      #toolbar { height: 52px; min-height: 52px; gap: 8px; padding: 0 10px; }
+      #toolbar .logo { position: sticky; left: 0; z-index: 2; background: rgba(20, 22, 30, 0.98); padding-right: 8px; }
+      .toolbar-sep { display: none; }
+      .mode-btn, .action-btn, .apply-btn { padding-left: 9px; padding-right: 9px; }
+      #build-progress { margin-left: 0; }
+      #build-progress-bar-wrap { width: 72px; }
+      .size-label { margin-left: 0; padding-right: 8px; }
+      #node-panel {
+        top: 52px; width: min(88vw, 320px); transform: translateX(0);
+        box-shadow: 10px 0 30px rgba(0, 0, 0, 0.45);
+      }
+      #node-panel.collapsed { transform: translateX(-100%); }
+      #node-panel-toggle { top: calc(50% + 26px); }
+      #node-panel-toggle.open { left: min(88vw, 320px); }
+      #node-panel-backdrop {
+        position: fixed; inset: 52px 0 0 0; z-index: 499;
+        background: rgba(0, 0, 0, 0.48);
+      }
+      #node-panel-backdrop.open { display: block; }
+      #main.with-panel { margin-left: 0; }
+      #main.with-panel #preview-box { left: 50%; }
+      #preview-box { max-width: calc(100vw - 20px); max-height: calc(100vh - 72px); }
+    }
+  </style>
+</head>
+<body style="display:flex;flex-direction:column;">
+
+  <!-- 顶部工具栏 -->
+  <div id="toolbar">
+    <span class="logo">游戏预览</span>
+    <span class="toolbar-sep"></span>
+
+    <div class="mode-group">
+      <button class="mode-btn active" data-mode="aspect">比例模式</button>
+      <button class="mode-btn" data-mode="resolution">分辨率模式</button>
+    </div>
+
+    <span class="toolbar-sep"></span>
+
+    <select class="res-select" id="preset-select"></select>
+
+    <input class="dim-input" id="custom-w" type="number" placeholder="宽" min="100" value="{{DESIGN_WIDTH}}">
+    <span class="dim-x">×</span>
+    <input class="dim-input" id="custom-h" type="number" placeholder="高" min="100" value="{{DESIGN_HEIGHT}}">
+    <button class="apply-btn" id="btn-apply">应用</button>
+
+    <span class="toolbar-sep"></span>
+
+    <button class="action-btn" id="btn-back">返回入口</button>
+    <button class="action-btn" id="btn-pull" disabled>拉取配置</button>
+    <button class="action-btn" id="btn-build" disabled>重新打包</button>
+    <button class="action-btn" id="btn-config" disabled>更新配置</button>
+
+    <div id="sync-warnings">
+      <span class="sync-warning" id="code-warning">代码有变更</span>
+      <span class="sync-warning" id="config-warning">配置有变更</span>
+    </div>
+
+    <div id="build-progress">
+      <div id="build-progress-bar-wrap"><div id="build-progress-bar"></div></div>
+      <span id="build-progress-text">当前空闲</span>
+      <span id="connection" style="color:#fbbf24" role="status"></span>
+    </div>
+
+    <span class="size-label" id="size-label">{{DESIGN_WIDTH}} x {{DESIGN_HEIGHT}}</span>
+  </div>
+
+  <!-- 主区域 -->
+  <div id="main">
+    <div id="preview-box">
+      <div id="drag-bar"></div>
+      <iframe id="preview-frame" src="{{GAME_URL}}" allowfullscreen></iframe>
+      <div id="resize-handle"></div>
+    </div>
+  </div>
+
+  <div id="status-toast"></div>
+
+  <!-- 节点检查器面板 -->
+  <div id="node-panel-backdrop"></div>
+  <div id="node-panel-toggle" title="节点检查器">▶</div>
+  <div id="node-panel" class="collapsed">
+    <div id="node-panel-header">
+      <span>节点检查器</span>
+      <button class="mini-btn" id="btn-refresh-tree" title="刷新">⟳</button>
+    </div>
+    <input id="node-search" type="text" placeholder="搜索节点...">
+    <div id="node-tree"></div>
+    <div id="node-details"></div>
+    <div class="node-panel-actions">
+      <button class="action-btn" id="btn-highlight">高亮</button>
+      <button class="action-btn" id="btn-log-node">输出</button>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var STORAGE_KEY = "preview-page.{{ENV_ID}}";
+      var CONFIG = {
+        envId: "{{ENV_ID}}",
+        envName: "{{ENV_NAME}}",
+        designWidth: {{DESIGN_WIDTH}},
+        designHeight: {{DESIGN_HEIGHT}},
+        apiBaseUrl: "{{API_BASE_URL}}",
+        version: "{{VERSION}}"
+      };
+
+      var box = document.getElementById("preview-box");
+      var frame = document.getElementById("preview-frame");
+      var resizeHandle = document.getElementById("resize-handle");
+      var dragBar = document.getElementById("drag-bar");
+      var main = document.getElementById("main");
+      var sizeLabel = document.getElementById("size-label");
+      var statusToast = document.getElementById("status-toast");
+      var presetSelect = document.getElementById("preset-select");
+      var customW = document.getElementById("custom-w");
+      var customH = document.getElementById("custom-h");
+      var codeWarning = document.getElementById("code-warning");
+      var configWarning = document.getElementById("config-warning");
+
+      function updateSyncWarnings(syncStatus) {
+        codeWarning.classList.toggle("visible", syncStatus.codeStale === true);
+        configWarning.classList.toggle("visible", syncStatus.configStale === true);
+      }
+
+      // 预设选项定义
+      var ASPECT_PRESETS = [
+        { value: "design", label: "设计比例 (" + CONFIG.designWidth + ":" + CONFIG.designHeight + ")" },
+        { value: "16:9", label: "16 : 9" },
+        { value: "4:3", label: "4 : 3" },
+        { value: "19.5:9", label: "19.5 : 9 (全面屏)" },
+        { value: "21:9", label: "21 : 9 (超宽屏)" },
+        { value: "1:1", label: "1 : 1" },
+        { value: "custom", label: "自定义比例" }
+      ];
+      var RESOLUTION_PRESETS = [
+        { value: "custom", label: "自定义" },
+        { value: CONFIG.designWidth + "x" + CONFIG.designHeight, label: "设计分辨率 (" + CONFIG.designWidth + "x" + CONFIG.designHeight + ")" },
+        { value: "1280x720", label: "1280 x 720 (720p)" },
+        { value: "1920x1080", label: "1920 x 1080 (1080p)" },
+        { value: "2560x1440", label: "2560 x 1440 (2K)" },
+        { value: "750x1334", label: "750 x 1334 (iPhone)" },
+        { value: "1080x1920", label: "1080 x 1920 (竖屏)" },
+        { value: "2340x1080", label: "2340 x 1080 (全面屏)" }
+      ];
+
+      // 加载状态（兼容旧格式）
+      var rawState = loadState();
+      var currentMode = rawState.mode || "aspect";
+      // 按模式分别存储的数据
+      var aspectPreset = rawState.aspectPreset || "design";
+      var aspectW = rawState.aspectW || CONFIG.designWidth;
+      var aspectH = rawState.aspectH || CONFIG.designHeight;
+      var resolutionPreset = rawState.resolutionPreset || (CONFIG.designWidth + "x" + CONFIG.designHeight);
+      var resolutionW = rawState.resolutionW || CONFIG.designWidth;
+      var resolutionH = rawState.resolutionH || CONFIG.designHeight;
+      // 兼容旧格式：如果新字段不存在，用旧字段初始化
+      if (!rawState.aspectPreset && !rawState.resolutionPreset) {
+        if (rawState.preset) {
+          if (currentMode === "aspect") {
+            aspectPreset = rawState.preset;
+            if (aspectPreset.indexOf(":") < 0 && aspectPreset.indexOf("x") >= 0) {
+              aspectPreset = "design"; // 旧数据是分辨率预设，转为设计比例
+            }
+          } else {
+            resolutionPreset = rawState.preset;
+          }
+        }
+        if (rawState.width) {
+          if (currentMode === "aspect") {
+            aspectW = rawState.width;
+            aspectH = rawState.height || CONFIG.designHeight;
+          } else {
+            resolutionW = rawState.width;
+            resolutionH = rawState.height || CONFIG.designHeight;
+          }
+        }
+      }
+
+      function loadState() {
+        try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); } catch (_) { return {}; }
+      }
+      function saveState() {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            mode: currentMode,
+            aspectPreset: aspectPreset,
+            aspectW: aspectW,
+            aspectH: aspectH,
+            resolutionPreset: resolutionPreset,
+            resolutionW: resolutionW,
+            resolutionH: resolutionH
+          }));
+        } catch (_) {}
+      }
+
+      // 获取当前模式下的数据
+      function getModeData() {
+        if (currentMode === "aspect") {
+          return { preset: aspectPreset, width: aspectW, height: aspectH };
+        }
+        return { preset: resolutionPreset, width: resolutionW, height: resolutionH };
+      }
+      function setModeData(preset, width, height) {
+        if (currentMode === "aspect") {
+          aspectPreset = preset;
+          aspectW = width;
+          aspectH = height;
+        } else {
+          resolutionPreset = preset;
+          resolutionW = width;
+          resolutionH = height;
+        }
+      }
+
+      // 渲染预设下拉框
+      function renderPresetOptions() {
+        var presets = currentMode === "aspect" ? ASPECT_PRESETS : RESOLUTION_PRESETS;
+        var html = "";
+        var data = getModeData();
+        presets.forEach(function (p) {
+          var selected = p.value === data.preset ? " selected" : "";
+          html += '<option value="' + p.value + '"' + selected + ">" + p.label + "</option>";
+        });
+        presetSelect.innerHTML = html;
+      }
+
+      // 恢复控件状态
+      function restoreControls() {
+        renderPresetOptions();
+        var data = getModeData();
+        customW.value = data.width;
+        customH.value = data.height;
+        presetSelect.value = data.preset;
+      }
+      restoreControls();
+
+      function showStatus(text) {
+        statusToast.textContent = text;
+        statusToast.classList.add("show");
+        setTimeout(function () { statusToast.classList.remove("show"); }, 2000);
+      }
+
+      function updateSizeLabel() {
+        sizeLabel.textContent = Math.round(box.clientWidth) + " x " + Math.round(box.clientHeight);
+      }
+
+      function getRatioFromPreset(preset) {
+        if (preset === "design" || !preset) {
+          return CONFIG.designWidth / CONFIG.designHeight;
+        }
+        if (preset === "custom") {
+          var rw = Number(customW.value) || CONFIG.designWidth;
+          var rh = Number(customH.value) || CONFIG.designHeight;
+          return rw / rh;
+        }
+        if (preset.indexOf(":") >= 0) {
+          var parts = preset.split(":");
+          return Number(parts[0]) / Number(parts[1]);
+        }
+        return CONFIG.designWidth / CONFIG.designHeight;
+      }
+
+      function applyAspectMode() {
+        var ratio = getRatioFromPreset(aspectPreset);
+        if (!ratio || !isFinite(ratio)) ratio = CONFIG.designWidth / CONFIG.designHeight;
+        var availW = main.clientWidth - 40;
+        var availH = main.clientHeight - 40;
+        var w = availW, h = w / ratio;
+        if (h > availH) { h = availH; w = h * ratio; }
+        box.style.width = Math.round(w) + "px";
+        box.style.height = Math.round(h) + "px";
+        box.style.left = "50%";
+        box.style.top = "50%";
+        box.style.transform = "translate(-50%, -50%)";
+        box.style.position = "absolute";
+        updateSizeLabel();
+      }
+
+      function applyResolutionMode() {
+        var availW = main.clientWidth - 40;
+        var availH = main.clientHeight - 40;
+        var w = Math.min(resolutionW, availW);
+        var h = Math.min(resolutionH, availH);
+        box.style.width = w + "px";
+        box.style.height = h + "px";
+        box.style.left = "50%";
+        box.style.top = "50%";
+        box.style.transform = "translate(-50%, -50%)";
+        box.style.position = "absolute";
+        updateSizeLabel();
+      }
+
+      function applyLayout() {
+        if (currentMode === "aspect") applyAspectMode();
+        else applyResolutionMode();
+      }
+
+      // 模式切换
+      document.querySelectorAll(".mode-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll(".mode-btn").forEach(function (b) { b.classList.remove("active"); });
+          this.classList.add("active");
+          currentMode = this.getAttribute("data-mode");
+          saveState();
+          renderPresetOptions();
+          restoreControls();
+          applyLayout();
+          showStatus(currentMode === "aspect" ? "已切换到比例模式" : "已切换到分辨率模式");
+        });
+      });
+
+      // 预设选择
+      presetSelect.addEventListener("change", function () {
+        var val = this.value;
+        var data = getModeData();
+        data.preset = val;
+        if (currentMode === "aspect") {
+          if (val === "custom") {
+            // 保持输入框当前值
+          } else {
+            var ratio = getRatioFromPreset(val);
+            var exampleW = Math.round(CONFIG.designHeight * ratio);
+            customW.value = exampleW;
+            customH.value = CONFIG.designHeight;
+            data.width = exampleW;
+            data.height = CONFIG.designHeight;
+          }
+        } else {
+          if (val !== "custom") {
+            var parts = val.split("x");
+            customW.value = parts[0];
+            customH.value = parts[1];
+            data.width = Math.max(100, Math.round(Number(parts[0]) || CONFIG.designWidth));
+            data.height = Math.max(100, Math.round(Number(parts[1]) || CONFIG.designHeight));
+          }
+        }
+        setModeData(data.preset, data.width, data.height);
+        saveState();
+        applyLayout();
+      });
+
+      // 应用按钮
+      document.getElementById("btn-apply").addEventListener("click", function () {
+        var w = Math.max(100, Math.round(Number(customW.value) || CONFIG.designWidth));
+        var h = Math.max(100, Math.round(Number(customH.value) || CONFIG.designHeight));
+        var preset = "custom";
+        if (currentMode === "aspect") {
+          // 检查是否匹配某个比例预设
+          var ratio = w / h;
+          ASPECT_PRESETS.forEach(function (p) {
+            if (p.value === "custom" || p.value === "design") return;
+            var pr = getRatioFromPreset(p.value);
+            if (Math.abs(ratio - pr) < 0.01) preset = p.value;
+          });
+          if (preset === "custom") {
+            var dr = CONFIG.designWidth / CONFIG.designHeight;
+            if (Math.abs(ratio - dr) < 0.01) preset = "design";
+          }
+        } else {
+          // 检查是否匹配某个分辨率预设
+          var presetVal = w + "x" + h;
+          for (var i = 0; i < RESOLUTION_PRESETS.length; i++) {
+            if (RESOLUTION_PRESETS[i].value === presetVal) {
+              preset = presetVal;
+              break;
+            }
+          }
+        }
+        setModeData(preset, w, h);
+        renderPresetOptions();
+        presetSelect.value = preset;
+        saveState();
+        applyLayout();
+        showStatus("已应用 " + w + " x " + h);
+      });
+
+      // 拖拽移动
+      var dragging = false;
+      var dragStartX = 0, dragStartY = 0, dragStartLeft = 0, dragStartTop = 0;
+      dragBar.addEventListener("mousedown", function (e) {
+        if (currentMode === "aspect") return; // 比例模式下不允许移动
+        dragging = true;
+        dragStartX = e.clientX; dragStartY = e.clientY;
+        var rect = box.getBoundingClientRect();
+        var mainRect = main.getBoundingClientRect();
+        dragStartLeft = rect.left - mainRect.left;
+        dragStartTop = rect.top - mainRect.top;
+        box.style.transform = "none";
+        e.preventDefault();
+      });
+
+      // 调整大小
+      var resizing = false;
+      var resizeStartX = 0, resizeStartY = 0, resizeStartW = 0, resizeStartH = 0;
+      resizeHandle.addEventListener("mousedown", function (e) {
+        if (currentMode === "aspect") return; // 比例模式下不允许调整
+        resizing = true;
+        resizeStartX = e.clientX; resizeStartY = e.clientY;
+        resizeStartW = box.clientWidth; resizeStartH = box.clientHeight;
+        e.preventDefault(); e.stopPropagation();
+      });
+
+      document.addEventListener("mousemove", function (e) {
+        if (dragging) {
+          var mainRect = main.getBoundingClientRect();
+          var left = dragStartLeft + (e.clientX - dragStartX);
+          var top = dragStartTop + (e.clientY - dragStartY);
+          box.style.left = left + "px";
+          box.style.top = top + "px";
+        }
+        if (resizing) {
+          currentWidth = Math.max(200, resizeStartW + (e.clientX - resizeStartX));
+          currentHeight = Math.max(150, resizeStartH + (e.clientY - resizeStartY));
+          box.style.width = currentWidth + "px";
+          box.style.height = currentHeight + "px";
+          updateSizeLabel();
+        }
+      });
+
+      document.addEventListener("mouseup", function () {
+        if (dragging || resizing) {
+          dragging = false; resizing = false;
+          saveState();
+        }
+      });
+
+      // 窗口resize
+      window.addEventListener("resize", function () {
+        applyLayout();
+      });
+
+      // 构建进度条
+      var buildProgressEl = document.getElementById("build-progress");
+      var buildProgressBar = document.getElementById("build-progress-bar");
+      var buildProgressText = document.getElementById("build-progress-text");
+      var pollTimer = 0;
+      var currentTaskId = "";
+
+      var PHASE_NAMES = {
+        init: "初始化",
+        git_prepare: "Git准备",
+        git_fetch: "Git获取",
+        git_merge: "Git合并",
+        git_push: "Git推送",
+        config_sync: "配置同步",
+        config_export: "配置导出",
+        config_validate: "配置验证",
+        inject_online_config_url: "注入配置",
+        cocos_build: "Cocos构建",
+        artifact_validate: "产物验证",
+        finalize: "完成"
+      };
+
+      function startPolling(taskId) {
+        currentTaskId = taskId;
+        buildProgressBar.style.width = "0%";
+        buildProgressText.textContent = "等待中...";
+        buildProgressText.className = "";
+        stopPolling();
+        pollTaskStatus();
+        pollTimer = setInterval(pollTaskStatus, 1200);
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = 0;
+        }
+      }
+
+      function pollTaskStatus() {
+        fetch(CONFIG.apiBaseUrl + "/tasks")
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            if (!res.success || !res.data || !res.data.length) return;
+            var tasks = res.data;
+            var task = null;
+            // 优先找当前跟踪的任务
+            if (currentTaskId) {
+              task = tasks.find(function (t) { return t.id === currentTaskId; });
+            }
+            // 否则找最新一个非成功的任务
+            if (!task) {
+              task = tasks.find(function (t) {
+                return t.status === "running" || t.status === "pending";
+              });
+            }
+            // 再否则找最近完成的
+            if (!task) {
+              tasks.sort(function (a, b) {
+                return new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0);
+              });
+              task = tasks[0];
+            }
+            if (!task) return;
+            currentTaskId = task.id;
+            updateProgressUI(task);
+          })
+          .catch(function () {});
+      }
+
+      function updateProgressUI(task) {
+        var progress = task.progress || 0;
+        var phase = task.phase || "";
+        var status = task.status || "";
+        var kind = task.kind === "config_update"
+          ? "配置更新"
+          : task.kind === "config_pull" ? "拉取配置" : "打包";
+        buildProgressBar.style.width = progress + "%";
+        if (status === "running" || status === "pending") {
+          var phaseName = PHASE_NAMES[phase] || phase;
+          buildProgressText.textContent = kind + " " + phaseName + " " + progress + "%";
+          buildProgressText.className = "";
+        } else if (status === "success") {
+          buildProgressText.textContent = kind + " 完成 ✓";
+          buildProgressText.className = "done";
+          stopPolling();
+          refreshEnvironmentStatus();
+          if (task.kind !== "config_pull") frame.contentWindow.location.reload();
+        } else if (status === "failed") {
+          buildProgressText.textContent = kind + " 失败 ✗";
+          buildProgressText.className = "error";
+          stopPolling();
+        } else if (status === "canceled" || status === "skipped") {
+          buildProgressText.textContent = kind + (status === "skipped" ? " 无变更" : " 已取消");
+          buildProgressText.className = "error";
+          stopPolling();
+        }
+      }
+
+      function setConnection(data, error) {
+        document.getElementById("connection").textContent = !data ? (error || "构建机离线")
+          : data.frozen ? "版本已冻结" : !data.published ? "尚未发布" : "";
+        ["btn-pull","btn-build","btn-config"].forEach(function (id) {
+          var button = document.getElementById(id);
+          button.disabled = !!button.dataset.pending || !data || data.frozen || (id === "btn-config" && !data.published);
+        });
+        updateSyncWarnings((data && data.syncStatus) || {});
+      }
+      function refreshEnvironmentStatus() {
+        fetch(CONFIG.apiBaseUrl + "/status", {cache:"no-store", signal:AbortSignal.timeout(6500)})
+          .then(function (response) { return response.json(); })
+          .then(function (response) {
+            setConnection(response.success && response.data, (response.error || {}).message);
+          })
+          .catch(function () { setConnection(null); });
+      }
+
+      // 返回入口按钮
+      document.getElementById("btn-back").addEventListener("click", function () {
+        window.location.assign("../");
+      });
+
+      document.getElementById("btn-pull").addEventListener("click", function () {
+        createTask(this, "pull", "拉取中...", "拉取配置");
+      });
+
+      document.getElementById("btn-build").addEventListener("click", function () {
+        createTask(this, "build", "正在提交...", "重新打包");
+      });
+
+      document.getElementById("btn-config").addEventListener("click", function () {
+        createTask(this, "update", "更新中...", "更新配置");
+      });
+
+      function createTask(btn, action, pendingText, idleText) {
+        btn.dataset.pending = "1";
+        btn.disabled = true;
+        btn.textContent = pendingText;
+        fetch(CONFIG.apiBaseUrl + "/" + action, {
+          method: "POST",
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.success) {
+              showStatus(idleText + "任务已加入队列: " + data.data.id);
+              startPolling(data.data.id);
+            } else {
+              showStatus("启动失败: " + ((data.error && data.error.message) || "未知错误"));
+            }
+          })
+          .catch(function (e) {
+            showStatus("请求失败: " + e.message);
+          })
+          .finally(function () {
+            delete btn.dataset.pending;
+            refreshEnvironmentStatus();
+            btn.textContent = idleText;
+          });
+      }
+
+      // 初始化
+      document.querySelectorAll(".mode-btn").forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-mode") === currentMode);
+      });
+      applyLayout();
+      setInterval(updateSizeLabel, 500);
+      setInterval(refreshEnvironmentStatus, 10000);
+      refreshEnvironmentStatus();
+
+      // 页面加载时检查是否有正在运行的任务
+      fetch(CONFIG.apiBaseUrl + "/tasks")
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (!res.success || !res.data || !res.data.length) return;
+          var tasks = res.data;
+          var running = tasks.find(function (t) {
+            return t.status === "running" || t.status === "pending";
+          });
+          if (running) {
+            startPolling(running.id);
+          }
+        })
+        .catch(function () {});
+
+      // =====================================================================
+      // 节点检查器
+      // =====================================================================
+
+      var nodePanel = document.getElementById("node-panel");
+      var nodePanelToggle = document.getElementById("node-panel-toggle");
+      var nodePanelBackdrop = document.getElementById("node-panel-backdrop");
+      var nodeTree = document.getElementById("node-tree");
+      var nodeDetails = document.getElementById("node-details");
+      var nodeSearch = document.getElementById("node-search");
+      var btnRefreshTree = document.getElementById("btn-refresh-tree");
+      var btnHighlight = document.getElementById("btn-highlight");
+      var btnLogNode = document.getElementById("btn-log-node");
+
+      var nodeState = {
+        treeData: null,
+        selectedNodeId: "",
+        expanded: {},
+        treeTimer: 0,
+        msgId: 0,
+        pending: {}
+      };
+
+      function postToGame(data) {
+        if (frame.contentWindow) {
+          frame.contentWindow.postMessage(data, location.origin);
+        }
+      }
+
+      function sendToGame(type, payload) {
+        var id = ++nodeState.msgId;
+        return new Promise(function (resolve) {
+          nodeState.pending[id] = resolve;
+          postToGame(Object.assign({ type: type, id: id }, payload || {}));
+          setTimeout(function () {
+            if (nodeState.pending[id]) {
+              delete nodeState.pending[id];
+              resolve({ type: "TIMEOUT" });
+            }
+          }, 5000);
+        });
+      }
+
+      window.addEventListener("message", function (e) {
+      if (e.origin !== location.origin || e.source !== frame.contentWindow || e.source === window) return;
+        if (!e.data || !e.data.id || !e.data.type) return;
+        var resolver = nodeState.pending[e.data.id];
+        if (resolver) {
+          delete nodeState.pending[e.data.id];
+          resolver(e.data);
+        }
+      });
+
+      // 面板折叠
+      function setNodePanelOpen(open) {
+        var isOpen = !nodePanel.classList.contains("collapsed");
+        if (isOpen === open) return;
+        nodePanel.classList.toggle("collapsed", isOpen);
+        nodePanelToggle.classList.toggle("open", !isOpen);
+        nodePanelToggle.textContent = isOpen ? "▶" : "◀";
+        nodePanelBackdrop.classList.toggle("open", !isOpen);
+        document.getElementById("main").classList.toggle("with-panel", !isOpen);
+        applyLayout();
+        if (!isOpen) startTreeRefresh();
+        else stopTreeRefresh();
+      }
+      nodePanelToggle.addEventListener("click", function () {
+        setNodePanelOpen(nodePanel.classList.contains("collapsed"));
+      });
+      nodePanelBackdrop.addEventListener("click", function () { setNodePanelOpen(false); });
+
+      // 刷新树
+      btnRefreshTree.addEventListener("click", function () {
+        refreshTree();
+      });
+
+      // 搜索
+      nodeSearch.addEventListener("input", function () {
+        refreshTree();
+      });
+
+      // 高亮
+      btnHighlight.addEventListener("click", function () {
+        if (!nodeState.selectedNodeId) return showStatus("请先选择节点");
+        sendToGame("HIGHLIGHT_NODE", { nodeId: nodeState.selectedNodeId }).then(function (res) {
+          if (res.success) showStatus("已高亮节点");
+          else showStatus("高亮失败");
+        });
+      });
+
+      // 输出
+      btnLogNode.addEventListener("click", function () {
+        if (!nodeState.selectedNodeId) return showStatus("请先选择节点");
+        sendToGame("LOG_NODE", { nodeId: nodeState.selectedNodeId }).then(function (res) {
+          if (res.success) showStatus("已输出到控制台");
+          else showStatus("输出失败");
+        });
+      });
+
+      function refreshTree() {
+        var search = nodeSearch.value || "";
+        sendToGame("GET_SCENE_TREE", { search: search }).then(function (res) {
+          if (res.type === "SCENE_TREE" && res.tree) {
+            nodeState.treeData = res.tree;
+            renderTree();
+          } else if (res.type === "ERROR") {
+            nodeTree.innerHTML = '<div style="padding:12px;color:#6b7280;font-size:12px;">' + escapeHtml(res.message || "获取场景树失败") + "</div>";
+          }
+        });
+      }
+
+      function renderTree() {
+        if (!nodeState.treeData) return;
+        nodeTree.innerHTML = "";
+        renderNodeItem(nodeTree, nodeState.treeData);
+      }
+
+      function renderNodeItem(container, node) {
+        var item = document.createElement("div");
+        item.className = "tree-item";
+
+        var row = document.createElement("div");
+        row.className = "tree-row" + (nodeState.selectedNodeId === node.id ? " selected" : "");
+        row.style.paddingLeft = (12 + node.depth * 14) + "px";
+
+        var hasChildren = node.childCount > 0;
+        var isExpanded = !!nodeState.expanded[node.id];
+
+        if (hasChildren) {
+          var toggle = document.createElement("span");
+          toggle.className = "tree-toggle";
+          toggle.textContent = isExpanded ? "▼" : "▶";
+          toggle.addEventListener("click", function (e) {
+            e.stopPropagation();
+            nodeState.expanded[node.id] = !isExpanded;
+            renderTree();
+          });
+          row.appendChild(toggle);
+        } else {
+          var spacer = document.createElement("span");
+          spacer.className = "tree-toggle";
+          row.appendChild(spacer);
+        }
+
+        var icon = document.createElement("span");
+        icon.className = "tree-icon";
+        icon.textContent = hasChildren ? "📁" : "📄";
+        row.appendChild(icon);
+
+        var name = document.createElement("span");
+        name.className = "tree-name" + (node.active ? "" : " inactive");
+        name.textContent = node.name;
+        name.title = node.name;
+        row.appendChild(name);
+
+        row.addEventListener("click", function () {
+          nodeState.selectedNodeId = node.id;
+          renderTree();
+          loadNodeDetails(node.id);
+        });
+
+        item.appendChild(row);
+
+        if (hasChildren && isExpanded && node.children) {
+          var childContainer = document.createElement("div");
+          childContainer.className = "tree-children expanded";
+          node.children.forEach(function (child) {
+            renderNodeItem(childContainer, child);
+          });
+          item.appendChild(childContainer);
+        }
+
+        container.appendChild(item);
+      }
+
+      function loadNodeDetails(nodeId) {
+        sendToGame("GET_NODE_DETAILS", { nodeId: nodeId }).then(function (res) {
+          if (res.type === "NODE_DETAILS" && res.details) {
+            renderNodeDetails(res.details);
+          } else {
+            nodeDetails.innerHTML = "<div style=\"color:#6b7280;\">无法加载节点详情</div>";
+          }
+        });
+      }
+
+      function renderNodeDetails(details) {
+        var html = "";
+
+        // Node 属性
+        html += '<div class="detail-card">';
+        html += '<div class="detail-title"><label><input type="checkbox" data-node-prop="active" ' + (details.active ? "checked" : "") + "> Node</label></div>";
+        html += buildFormRow("name", "name", details.name || "");
+        html += buildVectorRow("position", details.position);
+        html += buildVectorRow("scale", details.scale);
+        html += buildVectorRow("eulerAngles", details.eulerAngles);
+        html += '<div class="props-mini">activeInHierarchy: ' + String(details.activeInHierarchy) + "</div>";
+        html += "</div>";
+
+        // Components
+        if (details.components) {
+          details.components.forEach(function (comp) {
+            html += '<div class="detail-card">';
+            html += '<div class="detail-title">';
+            html += '<label><input type="checkbox" data-comp-id="' + comp.id + '" data-comp-prop="enabled" ' + (comp.enabled ? "checked" : "") + "> " + escapeHtml(comp.title || comp.name) + "</label>";
+            html += '<button class="mini-btn" data-comp-id="' + comp.id + '" data-action="logComp">输出</button>';
+            html += "</div>";
+
+            if (!comp.fields || !comp.fields.length) {
+              html += '<div class="props-mini">未配置可编辑字段</div>';
+            } else {
+              comp.fields.forEach(function (field) {
+                html += buildComponentField(comp.id, field);
+              });
+            }
+            html += "</div>";
+          });
+        }
+
+        nodeDetails.innerHTML = html;
+        bindDetailInputs();
+      }
+
+      function buildFormRow(prop, label, value) {
+        return '<div class="form-row"><label>' + escapeHtml(label) + '</label><input class="field-input" data-node-prop="' + prop + '" value="' + escapeAttr(value) + '"></div>';
+      }
+
+      function buildVectorRow(name, vec) {
+        vec = vec || { x: 0, y: 0, z: 0 };
+        var html = '<div class="vector-row"><label>' + name + "</label>";
+        ["x", "y", "z"].forEach(function (axis) {
+          var v = Number.isFinite(Number(vec[axis])) ? String(Math.round(Number(vec[axis]) * 1000) / 1000) : "0";
+          html += '<input class="field-input" type="number" step="0.01" data-node-vec="' + name + '" data-axis="' + axis + '" value="' + v + '">';
+        });
+        html += "</div>";
+        return html;
+      }
+
+      function buildComponentField(compId, field) {
+        var common = ' data-comp-id="' + compId + '" data-comp-field="' + field.key + '" data-field-type="' + field.type + '"';
+        var html = '<div class="form-row"><label>' + escapeHtml(field.name) + "</label>";
+        if (field.type === "bool") {
+          html += '<input type="checkbox"' + common + (field.value ? " checked" : "") + '>';
+        } else if (field.type === "color") {
+          html += '<input class="field-input" type="color"' + common + ' value="' + escapeAttr(field.value || "#ffffff") + '">';
+        } else if (field.type === "textarea") {
+          html += '<textarea class="field-input"' + common + ">" + escapeHtml(field.value == null ? "" : String(field.value)) + "</textarea>";
+        } else if (field.type === "number") {
+          html += '<input class="field-input" type="number" step="0.01"' + common + ' value="' + escapeAttr(String(field.value == null ? 0 : field.value)) + '">';
+        } else {
+          html += '<input class="field-input"' + common + ' value="' + escapeAttr(field.value == null ? "" : String(field.value)) + '">';
+        }
+        html += "</div>";
+        return html;
+      }
+
+      function bindDetailInputs() {
+        // Node props
+        nodeDetails.querySelectorAll("[data-node-prop]").forEach(function (el) {
+          el.addEventListener("change", function () {
+            var prop = this.getAttribute("data-node-prop");
+            var value = this.type === "checkbox" ? this.checked : this.value;
+            sendToGame("UPDATE_NODE_PROP", { nodeId: nodeState.selectedNodeId, prop: prop, value: value });
+          });
+        });
+
+        // Node vectors
+        nodeDetails.querySelectorAll("[data-node-vec]").forEach(function (el) {
+          el.addEventListener("change", function () {
+            var vecName = this.getAttribute("data-node-vec");
+            var axis = this.getAttribute("data-axis");
+            sendToGame("UPDATE_NODE_VEC", { nodeId: nodeState.selectedNodeId, vecName: vecName, axis: axis, value: this.value });
+          });
+        });
+
+        // Component enabled
+        nodeDetails.querySelectorAll("[data-comp-prop]").forEach(function (el) {
+          el.addEventListener("change", function () {
+            var compId = this.getAttribute("data-comp-id");
+            sendToGame("UPDATE_COMPONENT_PROP", { componentId: compId, prop: "enabled", value: this.checked });
+          });
+        });
+
+        // Component fields
+        nodeDetails.querySelectorAll("[data-comp-field]").forEach(function (el) {
+          el.addEventListener("change", function () {
+            var compId = this.getAttribute("data-comp-id");
+            var fieldKey = this.getAttribute("data-comp-field");
+            var fieldType = this.getAttribute("data-field-type");
+            var value = this.type === "checkbox" ? this.checked : this.value;
+            sendToGame("UPDATE_COMPONENT_FIELD", { componentId: compId, fieldKey: fieldKey, value: value, fieldType: fieldType });
+          });
+        });
+
+        // Log component
+        nodeDetails.querySelectorAll("[data-action=\"logComp\"]").forEach(function (el) {
+          el.addEventListener("click", function () {
+            showStatus("组件输出功能待实现");
+          });
+        });
+      }
+
+      function escapeHtml(str) {
+        if (str == null) return "";
+        return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      }
+
+      function escapeAttr(str) {
+        if (str == null) return "";
+        return String(str).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+
+      function startTreeRefresh() {
+        stopTreeRefresh();
+        nodeState.treeTimer = setInterval(refreshTree, 1500);
+      }
+
+      function stopTreeRefresh() {
+        if (nodeState.treeTimer) {
+          clearInterval(nodeState.treeTimer);
+          nodeState.treeTimer = 0;
+        }
+      }
+
+      // 初始化
+      if (!nodePanel.classList.contains("collapsed")) {
+        startTreeRefresh();
+      }
+
+      // iframe 加载完成后刷新树
+      frame.addEventListener("load", function () {
+        setTimeout(refreshTree, 500);
+      });
+    })();
+  </script>
+</body>
+</html>

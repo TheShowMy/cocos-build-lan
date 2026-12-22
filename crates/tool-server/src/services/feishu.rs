@@ -167,7 +167,10 @@ pub async fn send_build_finished(
     send_card_to_bots(bots, card).await
 }
 
-async fn send_card_to_bots(bots: &[FeishuBotConfig], card: Value) -> Vec<NotificationResult> {
+pub(crate) async fn send_card_to_bots(
+    bots: &[FeishuBotConfig],
+    card: Value,
+) -> Vec<NotificationResult> {
     if bots.is_empty() {
         return vec![NotificationResult {
             bot_name: "无".to_string(),
@@ -176,7 +179,11 @@ async fn send_card_to_bots(bots: &[FeishuBotConfig], card: Value) -> Vec<Notific
         }];
     }
 
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("飞书客户端");
     let mut results = Vec::with_capacity(bots.len());
     for bot in bots {
         let payload = json!({
@@ -194,14 +201,18 @@ async fn send_card_to_bots(bots: &[FeishuBotConfig], card: Value) -> Vec<Notific
         match response {
             Ok(response) => {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
+                let accepted = response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .is_some_and(|v| v["code"] == 0 || v["StatusCode"] == 0);
                 results.push(NotificationResult {
                     bot_name: bot.name.clone(),
-                    success: status.is_success(),
-                    detail: if status.is_success() {
+                    success: status.is_success() && accepted,
+                    detail: if status.is_success() && accepted {
                         format!("HTTP {}", status.as_u16())
                     } else {
-                        format!("HTTP {} {}", status.as_u16(), truncate_text(&body, 200))
+                        format!("HTTP {}，飞书拒绝了通知", status.as_u16())
                     },
                 });
             }
@@ -209,7 +220,7 @@ async fn send_card_to_bots(bots: &[FeishuBotConfig], card: Value) -> Vec<Notific
                 results.push(NotificationResult {
                     bot_name: bot.name.clone(),
                     success: false,
-                    detail: truncate_text(&error.to_string(), 200),
+                    detail: truncate_text(&error.without_url().to_string(), 200),
                 });
             }
         }

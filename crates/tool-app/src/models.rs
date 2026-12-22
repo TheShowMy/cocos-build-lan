@@ -84,6 +84,8 @@ pub enum BuildMode {
 #[serde(rename_all = "camelCase")]
 pub struct FeishuBot {
     #[serde(default)]
+    pub preview_only: bool,
+    #[serde(default)]
     pub id: String,
     pub name: String,
     pub api_key: String,

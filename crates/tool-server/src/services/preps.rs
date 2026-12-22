@@ -93,23 +93,32 @@ pub async fn create_prep_project(
     state: &AppState,
     request: CreatePrepProjectRequest,
 ) -> Result<PrepProject, AppError> {
-    validate_prep_params(&request.params).map_err(AppError::validation)?;
+    create_with_runner(state, request, crate::models::PrepRunner::Python).await
+}
 
+async fn create_with_runner(
+    state: &AppState,
+    request: CreatePrepProjectRequest,
+    runner: crate::models::PrepRunner,
+) -> Result<PrepProject, AppError> {
+    validate_prep_params(&request.params).map_err(AppError::validation)?;
     let id = generate_id();
     let project_dir = prep_project_dir(state, &id);
     fs::create_dir_all(&project_dir)
         .await
         .map_err(|error| AppError::internal(format!("创建准备项目目录失败: {error}")))?;
-    init_uv_project(&project_dir)
-        .await
-        .map_err(AppError::internal)?;
-
     let params = normalized_prep_params(&request.params);
-    write_prep_templates(&project_dir, &params, true)
-        .await
-        .map_err(AppError::internal)?;
+    if runner != crate::models::PrepRunner::ExportConfig {
+        init_uv_project(&project_dir)
+            .await
+            .map_err(AppError::internal)?;
+        write_prep_templates(&project_dir, &params, true)
+            .await
+            .map_err(AppError::internal)?;
+    }
 
     let project = PrepProject {
+        runner,
         id: id.clone(),
         name: request.name.trim().to_string(),
         path: project_dir.to_string_lossy().to_string(),
@@ -141,9 +150,11 @@ pub async fn update_prep_project(
         )));
     }
 
-    write_prep_templates(&project_dir, &params, false)
-        .await
-        .map_err(AppError::internal)?;
+    if existing.runner != crate::models::PrepRunner::ExportConfig {
+        write_prep_templates(&project_dir, &params, false)
+            .await
+            .map_err(AppError::internal)?;
+    }
 
     existing.name = request.name.trim().to_string();
     existing.description = request.description.trim().to_string();
@@ -174,6 +185,7 @@ pub async fn export_prep_project(
     Ok(PrepProjectExportPayload {
         schema_version: EXPORT_SCHEMA_VERSION,
         prep: PrepProjectExportMeta {
+            runner: project.runner,
             name: project.name,
             description: project.description,
             params: project
@@ -259,7 +271,7 @@ pub async fn run_prep_project_for_manual(
         String::new(),
     );
 
-    run_prep_project(&prep_project, request.params, &context)
+    run_prep_project(state, &prep_project, request.params, &context)
         .await
         .map_err(AppError::internal)
 }
@@ -281,6 +293,7 @@ pub async fn run_prep_project_for_tasks(
             .with_task_repos(&task_id, async {
                 let context = build_task_prep_execution_context(state, &task_id).await?;
                 let result = run_prep_project(
+                    state,
                     &prep_project,
                     request.params.clone(),
                     &context.placeholder_context,
@@ -344,6 +357,7 @@ pub async fn run_prep_project_for_tasks(
 }
 
 pub async fn run_prep_project(
+    state: &AppState,
     prep_project: &PrepProject,
     params: HashMap<String, Value>,
     context: &PlaceholderContext,
@@ -358,6 +372,50 @@ pub async fn run_prep_project(
 
     let command_args =
         build_prep_args(prep_project, &params, context).map_err(AppError::validation)?;
+    if prep_project.runner == crate::models::PrepRunner::ExportConfig {
+        return super::export::run_prep(state, &project_dir, &command_args).await;
+    }
+    let asset = if prep_project.runner == crate::models::PrepRunner::PythonPushAsset {
+        let path = context.replace_text("${remote_package_path}");
+        if path.is_empty()
+            || !command_args
+                .chunks_exact(2)
+                .any(|p| p[0] == "--path" && p[1] == path)
+        {
+            return Err(AppError::validation("切服只能使用当前任务的资源仓库"));
+        }
+        let dir = PathBuf::from(path);
+        let task_id = dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| preview_store::valid_name(n))
+            .ok_or_else(|| AppError::validation("无效的任务目录"))?;
+        let task = state.find_task(task_id).await?;
+        let (project, _) = state.resolve_task_context(&task).await?;
+        let expected = state
+            .workspaces_dir()
+            .canonicalize()?
+            .join(&project.workspace_dir_key)
+            .join("tasks")
+            .join(task_id)
+            .join("asset-repo");
+        if !preview_store::valid_name(&project.workspace_dir_key)
+            || dir.canonicalize()? != expected
+            || dir.join(".git").is_symlink()
+            || !dir.join(".git").is_dir()
+        {
+            return Err(AppError::validation("切服目录与受管任务不匹配"));
+        }
+        super::export::validate_repo(&task.asset_repo_url)?;
+        let origin = git::run_git_in_repo(&dir, ["remote", "get-url", "origin"]).await?;
+        if String::from_utf8_lossy(&origin.stdout).trim() != task.asset_repo_url {
+            return Err(AppError::conflict("资源仓库地址与任务配置不符"));
+        }
+        Some((dir, task.asset_repo_url))
+    } else {
+        None
+    };
     let mut command = Command::new("uv");
     command
         .arg("run")
@@ -377,8 +435,19 @@ pub async fn run_prep_project(
         }
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if let Some((dir, url)) = asset
+        && output.status.success()
+    {
+        git::run_git_with_auth(
+            &url,
+            &state.get_settings().await.git_config,
+            Some(&dir),
+            ["push", "--", &url],
+        )
+        .await?;
+    }
+    let stdout = super::redact(state, &String::from_utf8_lossy(&output.stdout)).await;
+    let stderr = super::redact(state, &String::from_utf8_lossy(&output.stderr)).await;
     let exit_code = output.status.code().unwrap_or(-1);
     let rendered_command = format!("uv run --python 3.14 main.py {}", command_args.join(" "));
 
@@ -705,7 +774,7 @@ async fn import_prep_project_as_new(
         description: payload.prep.description,
         params: payload.prep.params,
     };
-    let project = create_prep_project(state, request)
+    let project = create_with_runner(state, request, payload.prep.runner)
         .await
         .map_err(|error| error.to_string())?;
     restore_imported_files(Path::new(&project.path), &payload.files, false).await?;
@@ -726,7 +795,10 @@ async fn import_prep_project_as_update(
         return Err(format!("准备项目目录不存在: {}", project_dir.display()));
     }
 
-    write_prep_templates(&project_dir, &params, false).await?;
+    existing.runner = payload.prep.runner;
+    if existing.runner != crate::models::PrepRunner::ExportConfig {
+        write_prep_templates(&project_dir, &params, false).await?;
+    }
     restore_imported_files(&project_dir, &payload.files, true).await?;
 
     existing.name = payload.prep.name.trim().to_string();
@@ -1230,6 +1302,7 @@ mod tests {
 
     async fn create_saved_prep_project(state: &AppState, id: &str, path: PathBuf) -> PrepProject {
         let project = PrepProject {
+            runner: Default::default(),
             id: id.to_string(),
             name: "批量准备".to_string(),
             path: path.to_string_lossy().to_string(),
@@ -1353,6 +1426,7 @@ mod tests {
     #[test]
     fn build_prep_args_should_accept_valid_select_value() {
         let prep_project = PrepProject {
+            runner: Default::default(),
             id: "1".to_string(),
             name: "demo".to_string(),
             path: "/tmp/demo".to_string(),
@@ -1374,6 +1448,7 @@ mod tests {
     #[test]
     fn build_prep_args_should_inject_context_project_path_and_ignore_override() {
         let prep_project = PrepProject {
+            runner: Default::default(),
             id: "1".to_string(),
             name: "demo".to_string(),
             path: "/tmp/demo".to_string(),
@@ -1395,6 +1470,7 @@ mod tests {
     #[test]
     fn build_prep_args_should_reject_invalid_select_value() {
         let prep_project = PrepProject {
+            runner: Default::default(),
             id: "1".to_string(),
             name: "demo".to_string(),
             path: "/tmp/demo".to_string(),
@@ -1431,6 +1507,7 @@ mod tests {
     #[test]
     fn build_prep_args_should_use_fixed_value_and_ignore_runtime_override() {
         let prep_project = PrepProject {
+            runner: Default::default(),
             id: "1".to_string(),
             name: "demo".to_string(),
             path: "/tmp/demo".to_string(),

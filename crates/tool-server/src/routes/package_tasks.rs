@@ -169,6 +169,11 @@ async fn validate_task_request(
     if request.name.trim().is_empty() {
         return Err(AppError::validation("任务名称不能为空"));
     }
+    for url in [&request.code_repo_url, &request.asset_repo_url] {
+        if !url.trim().is_empty() {
+            services::export::validate_repo(url.trim())?;
+        }
+    }
     state.find_task_group(request.task_group_id.trim()).await?;
     serde_json::from_str::<serde_json::Value>(&request.build_args_json)
         .map_err(|error| AppError::validation(format!("构建参数 JSON 无效: {error}")))?;

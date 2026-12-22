@@ -29,8 +29,28 @@ pub async fn save_public_settings(
         super::parameters::normalize_definition(definition)?;
     }
     let mut settings = state.get_settings().await;
+    for project in &mut update.projects {
+        // A client can rename a project, never choose a path or redirect a managed workspace.
+        let previous = settings.projects.iter().find(|p| p.id == project.id);
+        if !project.workspace_dir_key.is_empty()
+            && previous.is_none_or(|p| p.workspace_dir_key != project.workspace_dir_key)
+        {
+            return Err(AppError::validation("工作目录标识由服务生成，不能修改"));
+        }
+        if let Some(old) = previous {
+            project.workspace_dir_key.clone_from(&old.workspace_dir_key);
+        }
+    }
+    for bot in &mut update.feishu_bots {
+        if bot.api_key.is_empty()
+            && let Some(previous) = settings.feishu_bots.iter().find(|old| old.id == bot.id)
+        {
+            bot.api_key.clone_from(&previous.api_key);
+        }
+    }
     validate_update(&update, &settings.engines)?;
     validate_references(&settings, &update)?;
+    super::preview::validate_links(state, &update).await?;
 
     settings.projects = update.projects;
     settings.feishu_bots = update.feishu_bots;
@@ -103,6 +123,7 @@ fn validate_update(
         if project.name.is_empty() || project.git_url.is_empty() || project.engine_name.is_empty() {
             return Err(AppError::validation("项目名称、Git 地址和关联引擎不能为空"));
         }
+        super::export::validate_repo(&project.git_url)?;
         if !project_ids.insert(project.id.clone()) {
             return Err(AppError::conflict("项目 ID 不能重复"));
         }

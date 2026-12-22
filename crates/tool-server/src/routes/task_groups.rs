@@ -229,14 +229,12 @@ async fn rename_scheme(
     Ok(Json(state.find_task_group(&group_id).await?))
 }
 
-async fn apply_scheme(
-    State(state): State<AppState>,
-    Path((group_id, scheme_id)): Path<(String, String)>,
-) -> Result<Json<crate::models::SchemeApplied>, AppError> {
-    let _edit = state.settings_edit.lock().await;
-    let _queue = state.idle_queue().await?;
-    let mut settings = state.get_settings().await;
-    let scheme = scheme_group(&mut settings, &group_id)?
+pub(crate) fn select_scheme(
+    settings: &mut crate::models::AppSettings,
+    group_id: &str,
+    scheme_id: &str,
+) -> Result<crate::models::BuildScheme, AppError> {
+    let scheme = scheme_group(settings, group_id)?
         .schemes
         .as_deref()
         .unwrap_or_default()
@@ -244,8 +242,19 @@ async fn apply_scheme(
         .find(|s| s.id == scheme_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("构建方案不存在"))?;
-    let scheme = prepare_scheme(&settings, &group_id, scheme, Some(&scheme_id))?;
-    apply_scheme_values(&mut settings, &group_id, &scheme)?;
+    let scheme = prepare_scheme(settings, group_id, scheme, Some(scheme_id))?;
+    apply_scheme_values(settings, group_id, &scheme)?;
+    Ok(scheme)
+}
+
+async fn apply_scheme(
+    State(state): State<AppState>,
+    Path((group_id, scheme_id)): Path<(String, String)>,
+) -> Result<Json<crate::models::SchemeApplied>, AppError> {
+    let _edit = state.settings_edit.lock().await;
+    let _queue = state.idle_queue().await?;
+    let mut settings = state.get_settings().await;
+    let scheme = select_scheme(&mut settings, &group_id, &scheme_id)?;
     state.save_settings(settings).await?;
     Ok(Json(crate::models::SchemeApplied {
         group: state.find_task_group(&group_id).await?,

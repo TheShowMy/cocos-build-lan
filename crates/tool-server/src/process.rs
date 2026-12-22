@@ -90,6 +90,11 @@ impl Command {
         self.0.args(args);
         self
     }
+    #[cfg(target_os = "macos")]
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.0.env_clear();
+        self
+    }
     pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
         self.0.env(key, value);
         self
@@ -112,12 +117,24 @@ impl Command {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "服务正在退出"));
         }
         self.0.kill_on_drop(true).stdin(Stdio::null());
+        #[cfg(target_os = "macos")]
+        let job = {
+            let job = Arc::new(Job::new()?);
+            self.0.process_group(job.pgid.load(Ordering::Relaxed));
+            job
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.0.process_group(0);
         #[cfg(windows)]
         self.0.creation_flags(
             windows_sys::Win32::System::Threading::CREATE_SUSPENDED
                 | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
         );
+        #[cfg(target_os = "macos")]
+        let child = self.0.spawn()?;
+        #[cfg(not(target_os = "macos"))]
         let mut child = self.0.spawn()?;
+        #[cfg(not(target_os = "macos"))]
         let job = match Job::attach(&child) {
             Ok(job) => Arc::new(job),
             Err(error) => {
@@ -131,10 +148,26 @@ impl Command {
     }
     pub async fn output(&mut self) -> io::Result<Output> {
         self.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let Child { child, job } = self.spawn()?;
-        let result = child.wait_with_output().await;
-        drop(job);
-        result
+        use tokio::io::AsyncReadExt;
+        let mut child = self.spawn()?;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (status, _, _) = tokio::try_join!(
+            async {
+                let status = child.wait().await?;
+                // Stop any helpers still holding inherited pipe descriptors.
+                child.terminate();
+                io::Result::Ok(status)
+            },
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )?;
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
     }
 }
 
@@ -156,6 +189,82 @@ impl DerefMut for Child {
 impl Child {
     pub fn terminate(&self) {
         self.job.terminate();
+    }
+
+    /// Only pause direct children with the exact executable in this private job.
+    /// Dropping the sender or reaching the deadline releases them independently
+    /// of the owner's log reader. The job still owns cleanup on cancellation.
+    #[cfg(target_os = "macos")]
+    pub fn pause_helpers(
+        &self,
+        executable: &std::path::Path,
+        limit: std::time::Duration,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = self.id()?;
+        let group = self.job.pgid.load(Ordering::Acquire);
+        if group <= 1 {
+            return None;
+        }
+        let identity = move |pid| {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let len = size_of::<libc::proc_bsdinfo>() as i32;
+            // SAFETY: the kernel initializes exactly one proc_bsdinfo on success.
+            let info = unsafe {
+                if libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    len,
+                ) != len
+                {
+                    return None;
+                }
+                info.assume_init()
+            };
+            (info.pbi_ppid == parent && info.pbi_pgid == group as u32).then_some((
+                (info.pbi_start_tvsec, info.pbi_start_tvusec),
+                info.pbi_status,
+            ))
+        };
+        let mut pids = [0i32; 64];
+        let mut held = Vec::new();
+        // SAFETY: both kernel calls receive the size of their writable buffers.
+        unsafe {
+            libc::proc_listchildpids(
+                parent as i32,
+                pids.as_mut_ptr().cast(),
+                size_of_val(&pids) as i32,
+            );
+        }
+        for pid in pids.into_iter().filter(|pid| *pid > 1) {
+            let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let len =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            if len > 0
+                && path.get(..len as usize) == Some(executable.as_os_str().as_bytes())
+                && let Some((started, status)) = identity(pid)
+                && status != libc::SSTOP
+                && unsafe { libc::kill(pid, libc::SIGSTOP) } == 0
+            {
+                held.push((pid, started));
+            }
+        }
+        if held.is_empty() {
+            return None;
+        }
+        let (release, wait) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(limit, wait).await;
+            for (pid, started) in held {
+                if identity(pid).is_some_and(|(same, _)| same == started) {
+                    // SAFETY: verify parent, process group and start time again.
+                    unsafe { libc::kill(pid, libc::SIGCONT) };
+                }
+            }
+        });
+        Some(release)
     }
 }
 
@@ -239,14 +348,215 @@ impl Drop for Job {
     }
 }
 
-#[cfg(not(windows))]
-struct Job;
-#[cfg(not(windows))]
+#[cfg(unix)]
+struct Job {
+    pgid: std::sync::atomic::AtomicI32,
+    #[cfg(target_os = "macos")]
+    _guard: tokio::process::Child,
+}
+
+#[cfg(unix)]
 impl Job {
-    fn attach(_: &tokio::process::Child) -> io::Result<Self> {
-        Ok(Self)
+    // A private process group survives SIGKILL of the service on macOS. Keep
+    // its leader blocked on a pipe whose only writer is owned by the service.
+    // EOF kills just this group, including grandchildren. The command is fixed,
+    // contains no user input and runs without the task's environment.
+    #[cfg(target_os = "macos")]
+    fn new() -> io::Result<Self> {
+        let guard = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "read -r unused; kill -KILL 0"])
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pgid = guard
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| io::Error::other("无效的进程组"))?;
+        Ok(Self {
+            pgid: pgid.into(),
+            _guard: guard,
+        })
     }
-    fn terminate(&self) {}
+
+    #[cfg(not(target_os = "macos"))]
+    fn attach(child: &tokio::process::Child) -> io::Result<Self> {
+        let pid = child
+            .id()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| io::Error::other("无效的进程组"))?;
+        Ok(Self { pgid: pid.into() })
+    }
+
+    fn terminate(&self) {
+        // process_group(0) gives this command its own group before exec.
+        let pgid = self.pgid.swap(0, Ordering::AcqRel);
+        if pgid > 1 {
+            // SAFETY: only signal this child's group, never the service's group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn pause_is_limited_to_matching_children_and_always_expires() {
+        use std::{path::Path, time::Duration};
+        use tokio::time::{sleep, timeout};
+        let limit = Duration::from_secs(2);
+        let mut task = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 0.3 & wait"])
+            .spawn()
+            .unwrap();
+        let mut unrelated = Command::new("/bin/sleep").arg("0.4").spawn().unwrap();
+        let hold = timeout(limit, async {
+            loop {
+                if let Some(hold) = task.pause_helpers(Path::new("/bin/sleep"), limit) {
+                    break hold;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(task.pause_helpers(Path::new("/bin/ls"), limit).is_none());
+        assert!(
+            timeout(Duration::from_secs(1), unrelated.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        assert!(task.try_wait().unwrap().is_none());
+        drop(hold);
+        assert!(
+            timeout(Duration::from_secs(1), task.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+
+        let mut task = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 0.4 & wait"])
+            .spawn()
+            .unwrap();
+        sleep(Duration::from_millis(80)).await;
+        let _hold = task
+            .pause_helpers(Path::new("/bin/sleep"), Duration::from_millis(120))
+            .unwrap();
+        assert!(
+            timeout(limit, task.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn abrupt_owner_exit_reaps_only_its_group() {
+        const PID_FILE: &str = "CBL_TEST_GROUP_PID";
+        if let Some(file) = std::env::var_os(PID_FILE) {
+            let mut task = Command::new("/bin/sleep").arg("40").spawn().unwrap();
+            std::fs::write(file, task.id().unwrap().to_string()).unwrap();
+            let _ = task.wait().await;
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("child");
+        let mut unrelated = Command::new("/bin/sleep").arg("40").spawn().unwrap();
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::unix_tests::abrupt_owner_exit_reaps_only_its_group",
+            ])
+            .env(PID_FILE, &file)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let tick = std::time::Duration::from_millis(30);
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(tick).await;
+            };
+            // Signal 0 checks liveness without delivering a signal.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+            owner.kill().await.unwrap();
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(tick).await
+            }
+            assert!(unrelated.try_wait().unwrap().is_none());
+            unrelated.terminate();
+            unrelated.wait().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parent_exit_releases_inherited_output_pipes() {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            Command::new("/bin/sh")
+                .args(["-c", "sleep 60 & echo finished"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"finished\n");
+    }
+
+    #[tokio::test]
+    async fn cancellation_closes_grandchild_pipes_but_leaves_other_tasks_alive() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::{Duration, timeout};
+        let mut unrelated = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60 & echo ready; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        child.terminate();
+        assert!(!child.wait().await.unwrap().success());
+        assert!(
+            timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.terminate();
+        unrelated.wait().await.unwrap();
+    }
 }
 
 #[cfg(all(test, windows))]

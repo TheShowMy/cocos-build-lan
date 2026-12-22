@@ -125,6 +125,7 @@ struct SettingsView {
     lan_port: u16,
     active_port: u16,
     git_username: String,
+    git_origins: Vec<String>,
     git_credentials_configured: bool,
     workspace_root: String,
 }
@@ -133,6 +134,7 @@ fn view(settings: &ToolSettings, port: u16) -> SettingsView {
         lan_port: settings.network.lan_port,
         active_port: port,
         git_username: settings.business.git_username.clone(),
+        git_origins: settings.business.git_origins.clone().unwrap_or_default(),
         git_credentials_configured: !settings.business.git_password.is_empty(),
         workspace_root: settings.business.workspace_root.clone(),
     }
@@ -152,6 +154,7 @@ struct SettingsUpdate {
     lan_port: u16,
     git_username: String,
     git_password: Option<String>,
+    git_origins: Option<Vec<String>>,
     #[serde(default)]
     clear_git_password: bool,
     workspace_root: String,
@@ -190,6 +193,20 @@ async fn save_settings(
     if !workspace.is_empty() {
         validate_workspace(Path::new(workspace))?;
     }
+    if let Some(raw) = update.git_origins {
+        let mut origins = std::collections::BTreeSet::new();
+        for url in raw {
+            let origin = crate::git::http_origin(url.trim())
+                .filter(|origin| origin == url.trim().trim_end_matches('/'))
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "Git 服务地址必须包含 HTTP(S) 协议及主机，不能包含路径或凭据",
+                    )
+                })?;
+            origins.insert(origin);
+        }
+        next.business.git_origins = Some(origins.into_iter().collect());
+    }
     next.network.lan_port = update.lan_port;
     next.business.workspace_root = workspace.to_string();
     next.business.git_username = update.git_username.trim().to_string();
@@ -198,7 +215,7 @@ async fn save_settings(
     } else if let Some(password) = update.git_password.filter(|value| !value.is_empty()) {
         next.business.git_password = password;
     }
-    write_settings(&machine.path, &next)?;
+    crate::state::persist_json(&machine.path, &next).await?;
     machine
         .app
         .set_git_config(next.business.git_config().into())
@@ -234,15 +251,6 @@ fn validate_workspace(path: &Path) -> Result<(), AppError> {
         .map_err(|_| AppError::validation("工作目录不可写"))?;
     drop(file);
     std::fs::remove_file(probe)?;
-    Ok(())
-}
-pub fn write_settings(path: &Path, settings: &ToolSettings) -> Result<(), AppError> {
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec_pretty(settings).map_err(|e| AppError::internal(e.to_string()))?,
-    )?;
-    std::fs::rename(temp, path)?;
     Ok(())
 }
 async fn engines(
@@ -342,8 +350,15 @@ async fn pick_path(
         let _guard = guard;
         match request.kind {
             PathKind::Engine => rfd::FileDialog::new()
-                .set_title("选择 CocosCreator.exe")
-                .add_filter("Cocos Creator", &["exe"])
+                .set_title("选择 Cocos Creator")
+                .add_filter(
+                    "Cocos Creator",
+                    if cfg!(target_os = "macos") {
+                        &["app"]
+                    } else {
+                        &["exe"]
+                    },
+                )
                 .pick_file(),
             PathKind::Workspace => rfd::FileDialog::new()
                 .set_title("选择构建工作目录")

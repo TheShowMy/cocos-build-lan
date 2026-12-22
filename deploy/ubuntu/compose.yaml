@@ -1,0 +1,57 @@
+name: cocos-preview
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    user: "1000:1000"
+    restart: unless-stopped
+    entrypoint: ["/usr/bin/weed"]
+    command:
+      - server
+      - -ip=127.0.0.1
+      - -ip.bind=0.0.0.0
+      - -dir=/data
+      - -master.volumeSizeLimitMB=2048
+      - -volume.max=0
+      - -s3
+      - -s3.config=/run/s3.json
+      - -s3.iam=false
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
+    ports: ["127.0.0.1:8333:8333"]
+    volumes:
+      - type: bind
+        source: /data/seaweedfs
+        target: /data
+        bind:
+          create_host_path: false
+      - ./secrets/s3.json:/run/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9333/cluster/status"]
+      interval: 15s
+      timeout: 4s
+      start_period: 30s
+      retries: 4
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: &log
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+  gateway:
+    image: cocos-preview-gateway:0.3.2
+    build: .
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    restart: unless-stopped
+    ports: ["43148:43148"]
+    volumes: ["./secrets/gateway.json:/run/gateway.json:ro"]
+    healthcheck:
+      test: ["CMD", "/gateway", "health"]
+      interval: 20s
+      timeout: 6s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    logging: *log

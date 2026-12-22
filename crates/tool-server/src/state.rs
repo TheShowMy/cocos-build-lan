@@ -37,6 +37,11 @@ pub enum RuntimeFlushMode {
     Immediate,
 }
 
+struct BuildControl {
+    id: uuid::Uuid,
+    cancel: watch::Sender<bool>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     data_dir: PathBuf,
@@ -50,31 +55,27 @@ pub struct AppState {
     persisted_runtime_revision: Arc<AtomicU64>,
     build_in_progress: Arc<Mutex<bool>>,
     restart_registry: RestartRegistry,
-    cancel_sender: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    control: Arc<Mutex<Option<BuildControl>>>,
     active_task_id: Arc<RwLock<Option<String>>>,
     pub operations: Arc<RwLock<()>>,
     pub settings_edit: Arc<Mutex<()>>,
+    pub preview: Arc<crate::services::preview::Preview>,
     queued_task_ids: Arc<RwLock<Vec<String>>>,
     runtime_finalized: Arc<std::sync::atomic::AtomicBool>,
     pub shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn load(data_dir: PathBuf) -> Self {
-        Self::load_with_restart_registry(data_dir, RestartRegistry::default()).await
+        Self::try_load(data_dir).await.expect("load test settings")
     }
 
-    pub async fn load_with_restart_registry(
-        data_dir: PathBuf,
-        restart_registry: RestartRegistry,
-    ) -> Self {
+    pub async fn try_load(data_dir: PathBuf) -> Result<Self, AppError> {
         let settings_path = data_dir.join("settings.json");
         let runtime_path = data_dir.join("runtime_state.json");
-        let loaded_settings = load_settings(&settings_path).await.unwrap_or_else(|error| {
-            warn!(error = %error, path = %settings_path.display(), "加载设置文件失败，将使用默认配置");
-            AppSettings::default()
-        });
+        // Normalization may write back immediately. Never normalize a fallback over existing data.
+        let loaded_settings = load_settings(&settings_path).await?;
         let (mut normalized_settings, mut normalized_settings_changed) =
             normalize_settings(loaded_settings);
         match crate::services::parameters::normalize_identifiers(&mut normalized_settings) {
@@ -132,11 +133,12 @@ impl AppState {
             runtime_revision: Arc::new(AtomicU64::new(0)),
             persisted_runtime_revision: Arc::new(AtomicU64::new(0)),
             build_in_progress: Arc::new(Mutex::new(false)),
-            restart_registry,
-            cancel_sender: Arc::new(Mutex::new(None)),
+            restart_registry: RestartRegistry::default(),
+            control: Arc::new(Mutex::new(None)),
             active_task_id: Arc::new(RwLock::new(None)),
             operations: Arc::new(RwLock::new(())),
             settings_edit: Arc::default(),
+            preview: Arc::default(),
             queued_task_ids: Arc::default(),
             runtime_finalized: Arc::default(),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -149,7 +151,7 @@ impl AppState {
             normalized_stale_builds,
             "应用状态加载完成"
         );
-        state
+        Ok(state)
     }
 
     pub async fn operation(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, AppError> {
@@ -162,8 +164,11 @@ impl AppState {
 
     pub async fn stop_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        if let Some(sender) = self.cancel_sender.lock().await.as_ref() {
-            let _ = sender.send(true);
+        if let Err(error) = crate::services::preview::cancel_waiting(self).await {
+            warn!(%error,"取消预览等待队列失败");
+        }
+        if let Some(sender) = self.control.lock().await.as_ref() {
+            sender.cancel.send_replace(true);
         }
     }
 
@@ -258,11 +263,11 @@ impl AppState {
             active_task_id: self.active_task_id.read().await.clone(),
             queued_task_ids: self.queued_task_ids.read().await.clone(),
             cancel_requested: self
-                .cancel_sender
+                .control
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|sender| *sender.borrow()),
+                .is_some_and(|control| *control.cancel.borrow()),
             package_tasks: runtime_state
                 .package_tasks
                 .into_iter()
@@ -482,23 +487,43 @@ impl AppState {
         Ok(flag)
     }
 
-    pub async fn try_start_build(&self) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    pub fn scheme_snapshot(&self, settings: AppSettings) -> Self {
+        // Only the immutable build inputs differ. Runtime, queue and cancellation stay shared.
+        Self {
+            settings: Arc::new(RwLock::new(strip_runtime_from_settings(settings))),
+            ..self.clone()
+        }
+    }
+
+    pub async fn try_start_build(&self) -> Result<uuid::Uuid, AppError> {
+        let id = uuid::Uuid::new_v4();
+        self.reserve_build(id).await?;
+        Ok(id)
+    }
+
+    pub async fn reserve_build(&self, id: uuid::Uuid) -> Result<(), AppError> {
         let mut flag = self.build_in_progress.lock().await;
         if *flag {
             return Err(AppError::conflict("已有打包任务在进行中"));
         }
+        let mut control = self.control.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AppError::conflict("服务正在退出"));
+        }
         *flag = true;
-        let (sender, _) = watch::channel(false);
-        *self.cancel_sender.lock().await = Some(sender);
+        let (cancel, _) = watch::channel(false);
+        *control = Some(BuildControl { id, cancel });
         Ok(())
     }
 
     pub async fn cancel_active_build(&self, task_id: &str) -> Result<(), AppError> {
+        let _queue = self.build_in_progress.lock().await;
         let active = self.active_task_id.read().await.clone();
         if active.as_deref() != Some(task_id) {
             return Err(AppError::conflict("该任务不是当前正在执行的构建任务"));
         }
-        let sender_guard = self.cancel_sender.lock().await;
+        let sender_guard = self.control.lock().await;
         let Some(sender) = sender_guard.as_ref() else {
             return Err(AppError::conflict("当前没有可终止的打包任务"));
         };
@@ -515,16 +540,26 @@ impl AppState {
         .await?;
         // Publish cancellation after the state write so a fast worker cannot be
         // changed back from Canceled to Canceling by this request.
-        sender.send_replace(true);
+        sender.cancel.send_replace(true);
+        Ok(())
+    }
+
+    pub async fn cancel_execution(&self, id: uuid::Uuid) -> Result<(), AppError> {
+        let guard = self.control.lock().await;
+        let active = guard
+            .as_ref()
+            .filter(|c| c.id == id)
+            .ok_or_else(|| AppError::conflict("该执行已结束或不在运行"))?;
+        active.cancel.send_replace(true);
         Ok(())
     }
 
     pub async fn cancellation_receiver(&self) -> Option<watch::Receiver<bool>> {
-        self.cancel_sender
+        self.control
             .lock()
             .await
             .as_ref()
-            .map(watch::Sender::subscribe)
+            .map(|c| c.cancel.subscribe())
     }
 
     pub async fn remove_queued_tasks(&self, ids: &[String]) {
@@ -547,7 +582,7 @@ impl AppState {
     pub async fn finish_build(&self) {
         let mut flag = self.build_in_progress.lock().await;
         *flag = false;
-        *self.cancel_sender.lock().await = None;
+        *self.control.lock().await = None;
         *self.active_task_id.write().await = None;
         self.queued_task_ids.write().await.clear();
     }
@@ -637,15 +672,33 @@ impl AppState {
 }
 
 pub async fn load_settings(path: &Path) -> Result<AppSettings, AppError> {
-    if !path.exists() {
-        return Ok(AppSettings::default());
-    }
-
-    let raw = fs::read(path).await?;
-    Ok(serde_json::from_slice(&raw)?)
+    let raw = match fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(AppSettings::default());
+        }
+        Err(e) => {
+            return Err(AppError::internal(format!(
+                "无法读取 {}，{e}",
+                path.display()
+            )));
+        }
+    };
+    serde_json::from_slice(&raw).map_err(|e| {
+        AppError::validation(format!(
+            "业务配置 {} 第 {} 行第 {} 列格式错误，已保留原文件",
+            path.display(),
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 pub async fn persist_settings(path: &Path, settings: &AppSettings) -> Result<(), AppError> {
+    persist_json(path, settings).await
+}
+
+pub async fn persist_json(path: &Path, settings: &impl serde::Serialize) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -654,7 +707,11 @@ pub async fn persist_settings(path: &Path, settings: &AppSettings) -> Result<(),
     let content = serde_json::to_vec_pretty(settings)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let result: Result<(), std::io::Error> = async {
-        let mut file = fs::File::create(&temporary).await?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&temporary).await?;
         file.write_all(&content).await?;
         file.sync_all().await?;
         drop(file);
@@ -1234,6 +1291,25 @@ mod tests {
         assert_eq!(stripped.progress, 0);
         assert_eq!(stripped.last_log_path, None);
         assert_eq!(stripped.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_settings_stop_startup_without_overwriting_or_disclosing_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for raw in [
+            r#"{"gitConfig":{}}"#,
+            r#"{"packageTasks":"sensitive-value"}"#,
+            "{",
+        ] {
+            fs::write(&path, raw).await.unwrap();
+            let Err(error) = AppState::try_load(dir.path().to_owned()).await else {
+                panic!("invalid settings must stop startup");
+            };
+            assert!(error.message().contains("settings.json"));
+            assert!(!error.message().contains("sensitive-value"));
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+        }
     }
 
     #[tokio::test]

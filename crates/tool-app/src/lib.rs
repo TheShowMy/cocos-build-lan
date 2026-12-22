@@ -7,12 +7,12 @@ mod schemes;
 use dioxus::{document, prelude::*};
 use dioxus_free_icons::{
     Icon,
-    icons::ld_icons::{LdFileText, LdHammer, LdMoon, LdPackage, LdSettings, LdSun},
+    icons::ld_icons::{LdFileText, LdHammer, LdMonitorPlay, LdMoon, LdPackage, LdSettings, LdSun},
 };
 use dioxus_router::*;
 use gloo_timers::future::TimeoutFuture;
 
-use crate::pages::{Logs, Package, Prep, Settings};
+use crate::pages::{Logs, Package, Prep, Preview, Settings};
 
 const APP_CSS: Asset = asset!("/assets/app.css");
 const EDITOR_JS: Asset = asset!("/assets/editor.bundle.js");
@@ -23,6 +23,8 @@ pub enum Route {
     #[layout(Shell)]
     #[route("/package")]
     Package {},
+    #[route("/preview")]
+    Preview {},
     #[route("/prep")]
     Prep {},
     #[route("/logs")]
@@ -191,6 +193,7 @@ fn Shell() -> Element {
                 }
                 nav { class: "topbar__nav", "aria-label": "主导航",
                     NavItem { to: Route::Package {}, label: "打包", icon: "package" }
+                    NavItem { to: Route::Preview {}, label: "游戏预览", icon: "preview" }
                     NavItem { to: Route::Prep {}, label: "打包准备", icon: "prep" }
                     NavItem { to: Route::Logs {}, label: "构建日志", icon: "logs" }
                     NavItem { to: Route::Settings {}, label: "设置", icon: "settings" }
@@ -217,6 +220,7 @@ fn NavItem(to: Route, label: &'static str, icon: &'static str) -> Element {
         Link { to, active_class: "is-active",
             match icon {
                 "package" => rsx! { Icon { width: 16, height: 16, icon: LdPackage } },
+                "preview" => rsx! { Icon { width: 16, height: 16, icon: LdMonitorPlay } },
                 "prep" => rsx! { Icon { width: 16, height: 16, icon: LdHammer } },
                 "logs" => rsx! { Icon { width: 16, height: 16, icon: LdFileText } },
                 _ => rsx! { Icon { width: 16, height: 16, icon: LdSettings } },

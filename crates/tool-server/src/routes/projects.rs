@@ -44,6 +44,7 @@ async fn get_project_branches(
     let settings = state.get_settings().await;
     let project = state.find_project(&query.project_id).await?;
 
+    let _guard = state.restart_guard("读取项目分支");
     let branches = git::list_remote_branches(&project.git_url, &settings.git_config).await?;
 
     Ok(Json(ProjectBranchesResponse {
@@ -64,6 +65,8 @@ async fn initialize_project(
     State(state): State<AppState>,
     Json(payload): Json<ProjectWorkspaceInitializeRequest>,
 ) -> Result<Json<ProjectWorkspaceStatus>, AppError> {
+    let _guard = state.restart_guard("初始化项目仓库");
+    let _idle = state.idle_queue().await?;
     let status =
         services::projects::initialize_project_workspace(&state, &payload.project_id).await?;
     Ok(Json(status))
@@ -73,6 +76,8 @@ async fn cleanup_project_worktree(
     State(state): State<AppState>,
     Json(payload): Json<ProjectWorktreeCleanupRequest>,
 ) -> Result<Json<ProjectWorktreeCleanupResponse>, AppError> {
+    let _guard = state.restart_guard("清理项目仓库");
+    let _idle = state.idle_queue().await?;
     let result = services::projects::cleanup_project_worktree(&state, &payload.project_id).await?;
     Ok(Json(result))
 }

@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::sleep;
 use tracing::{error, info};
@@ -19,12 +16,6 @@ use super::{
     logging::append_task_logs,
     task::{collect_requested_tasks, handle_task_failure, run_single_task, validate_package_tasks},
 };
-
-#[derive(Debug, Clone)]
-struct QueueCleanupTarget {
-    task_id: String,
-    project_id: String,
-}
 
 #[derive(Debug, Clone)]
 struct QueueTaskSnapshot {
@@ -75,9 +66,12 @@ async fn watch_cancel_timeouts(state: AppState) {
     }
 }
 
-pub async fn start_build(state: AppState, request: BuildStartRequest) -> Result<(), AppError> {
+pub async fn start_build(
+    state: AppState,
+    request: BuildStartRequest,
+) -> Result<uuid::Uuid, AppError> {
     let operation = state.operation().await?;
-    state.try_start_build().await?;
+    let id = state.try_start_build().await?;
     let tasks = match collect_requested_tasks(&state, &request).await {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -98,22 +92,24 @@ pub async fn start_build(state: AppState, request: BuildStartRequest) -> Result<
     tokio::spawn(async move {
         let _operation = operation;
         let _restart_guard = state.restart_guard("打包任务队列");
-        let watchdog_state = state.clone();
-        tokio::spawn(watch_cancel_timeouts(watchdog_state));
-        if let Err(error) = run_build_queue(state.clone(), task_ids).await {
-            error!(error = %error, "构建队列执行失败");
+        let watchdog = tokio::spawn(watch_cancel_timeouts(state.clone()));
+        match tokio::spawn(run_build_queue(state.clone(), task_ids)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => error!(%error, "构建队列执行失败"),
+            Err(_) => error!("构建队列异常退出"),
         }
+        watchdog.abort();
         state.finish_build().await;
     });
 
-    Ok(())
+    Ok(id)
 }
 
 async fn run_build_queue(state: AppState, task_ids: Vec<String>) -> Result<(), AppError> {
     let queue_started_at = chrono::Local::now();
-    let cleanup_targets = collect_cleanup_targets(&state, &task_ids).await;
     let task_snapshots = collect_task_snapshots(&state, &task_ids).await;
-    let settings = state.get_settings().await;
+    let mut settings = state.get_settings().await;
+    settings.feishu_bots.retain(|bot| !bot.preview_only);
     let start_notify_logs = format_notification_logs(
         "整轮开始通知",
         &feishu::send_build_started(
@@ -136,15 +132,25 @@ async fn run_build_queue(state: AppState, task_ids: Vec<String>) -> Result<(), A
             break;
         }
         state.set_active_task(Some(task_id.clone())).await;
-        match super::cancel_on_request(
+        let mut synced = None;
+        let result = super::cancel_on_request(
             &state,
             state.with_task_repos(
                 task_id,
-                run_single_task(&state, task_id, &start_notify_logs),
+                run_single_task(&state, task_id, &start_notify_logs, &mut synced),
             ),
         )
-        .await
-        {
+        .await;
+        // Only a clean, successfully synchronized worktree belongs to this task.
+        // Never clean queued projects or the user's pre-existing changes.
+        if let Some(repo) = synced {
+            let message = match crate::git::cleanup_generated(&repo).await {
+                Ok(()) => "已清理本次任务生成的主工程改动".to_owned(),
+                Err(error) => format!("主工程保留现场，请检查：{error}"),
+            };
+            let _ = super::logging::append_task_log(&state, task_id, &message).await;
+        }
+        match result {
             Ok(()) => {
                 if let Some(task) = task_snapshots.iter().find(|task| task.task_id == *task_id) {
                     success_tasks.push(FinishedTaskSummary {
@@ -168,6 +174,8 @@ async fn run_build_queue(state: AppState, task_ids: Vec<String>) -> Result<(), A
                 break;
             }
             Err(error) => {
+                let error =
+                    AppError::internal(crate::services::redact(&state, error.message()).await);
                 handle_task_failure(&error);
                 let updated_runtime = state
                     .update_task_runtime(task_id, RuntimeFlushMode::Immediate, |runtime| {
@@ -248,7 +256,6 @@ async fn run_build_queue(state: AppState, task_ids: Vec<String>) -> Result<(), A
         let _ = append_task_logs(&state, &task.task_id, &finish_notify_logs).await;
     }
 
-    finalize_main_repo_cleanup(&state, &cleanup_targets).await;
     info!(
         success_count = success_tasks.len(),
         failed_count = failed_tasks.len(),
@@ -277,72 +284,6 @@ async fn cancel_remaining_tasks(state: &AppState, task_ids: &[String]) {
             .await;
     }
     state.set_active_task(None).await;
-}
-
-async fn collect_cleanup_targets(state: &AppState, task_ids: &[String]) -> Vec<QueueCleanupTarget> {
-    let mut targets = Vec::new();
-
-    for task_id in task_ids {
-        let Ok(task) = state.find_task(task_id).await else {
-            continue;
-        };
-        let Ok((project, _)) = state.resolve_task_context(&task).await else {
-            continue;
-        };
-        targets.push(QueueCleanupTarget {
-            task_id: task_id.clone(),
-            project_id: project.id,
-        });
-    }
-
-    targets
-}
-
-async fn finalize_main_repo_cleanup(state: &AppState, targets: &[QueueCleanupTarget]) {
-    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for target in targets {
-        grouped
-            .entry(&target.project_id)
-            .or_default()
-            .push(&target.task_id);
-    }
-
-    for (project_id, task_ids) in grouped {
-        let Ok(project) = state.find_project(project_id).await else {
-            let message = format!("全部任务结束后清理主工程仓库时跳过：未找到项目 {project_id}");
-            for task_id in task_ids {
-                let _ = super::logging::append_task_log(state, task_id, &message).await;
-            }
-            continue;
-        };
-
-        let repo_dir = state.workspace_main_repo_dir(&project);
-        let message = if !repo_dir.exists() {
-            format!(
-                "全部任务结束后清理主工程仓库时跳过：仓库不存在 {}",
-                repo_dir.display()
-            )
-        } else {
-            match crate::git::cleanup_all_changes(&repo_dir).await {
-                Ok(result) => format!(
-                    "全部任务结束后已清理主工程仓库: path={}, staged={}, unstaged={}, untracked={}",
-                    repo_dir.display(),
-                    result.had_staged_changes,
-                    result.had_unstaged_changes,
-                    result.had_untracked_files
-                ),
-                Err(error) => format!(
-                    "全部任务结束后清理主工程仓库失败: path={}, error={}",
-                    repo_dir.display(),
-                    error
-                ),
-            }
-        };
-
-        for task_id in task_ids {
-            let _ = super::logging::append_task_log(state, task_id, &message).await;
-        }
-    }
 }
 
 async fn collect_task_snapshots(state: &AppState, task_ids: &[String]) -> Vec<QueueTaskSnapshot> {

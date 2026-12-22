@@ -81,6 +81,7 @@ mod tests {
         let state = AppState::load(data_dir.clone()).await;
         state
             .set_git_config(GitConfig {
+                origins: vec![],
                 username: "builder-bot".to_owned(),
                 password: "secret-token".to_owned(),
             })
@@ -142,6 +143,7 @@ mod tests {
             .unwrap();
         state
             .set_git_config(GitConfig {
+                origins: vec![],
                 username: "builder".to_owned(),
                 password: "secret".to_owned(),
             })

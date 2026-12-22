@@ -763,3 +763,43 @@ fieldset.parameter-fields { border: 0; padding: 0; margin: 0; min-width: 0; disp
   .scheme-switcher { width: 100%; }
   .scheme-switcher .preset-chip { max-width: 140px; }
 }
+
+/* 游戏预览 */
+.preview-side .section-heading { padding: 2px 8px; }
+.preview-project, .preview-env { color: var(--fg); }
+.preview-project {
+  cursor: pointer; font: inherit; text-align: left; padding: 9px 10px;
+  display: flex; justify-content: space-between; align-items: center;
+  border: 0; border-radius: var(--radius); background: transparent;
+}
+.preview-project:hover { background: var(--surface-2); }
+.preview-project.selected { background: var(--accent-soft); color: var(--accent); }
+.preview-layout small { color: var(--muted); display: block; font-size: 11.5px; font-weight: normal; }
+.preview-schedule { padding: 14px 8px; margin-top: 6px; border-top: 1px solid var(--border); }
+.preview-schedule small { margin-top: 8px; font-family: var(--font-mono); }
+.preview-intro { padding: 34px 18px; text-align: center; }
+.preview-intro strong { font-size: 15px; }
+.preview-warning { color: var(--warn); background: var(--warn-soft); padding: 9px 12px; border-radius: var(--radius); }
+.preview-env { padding: 12px 0 4px; margin-top: 8px; border-top: 1px solid var(--border); }
+.preview-heading, .preview-details, .preview-actions, .preview-links, .preview-links a {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+}
+.preview-heading strong { font-size: 14px; }
+.preview-details { margin-top: 6px; gap: 10px 20px; }
+.preview-details > div:not(.preview-actions) { flex: 1 1 145px; overflow-wrap: anywhere; }
+.preview-actions { margin-left: auto; }
+.preview-links { gap: 13px; font-size: 12px; }
+.preview-links a { gap: 4px; }
+.preview-runs { margin-top: 10px; overflow-x: auto; }
+.preview-phase small { max-width: 235px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.preview-commits { overflow-wrap: anywhere; color: var(--muted); }
+.preview-log {
+  margin: 0; min-height: 0; flex: 1; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere;
+  padding: 12px; color: var(--fg-2); background: var(--surface-2);
+  border-radius: var(--radius); font: 12px/1.6 var(--font-mono);
+}
+@media (max-width: 760px) {
+  .preview-side { width: 100%; }
+  .preview-layout .section-heading, .preview-layout .toolbar { flex-wrap: wrap; }
+  .preview-actions { margin-left: 0; }
+}

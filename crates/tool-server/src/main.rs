@@ -2,6 +2,8 @@
 mod error;
 mod git;
 mod machine;
+#[cfg(target_os = "macos")]
+mod mcp;
 mod models;
 mod process;
 mod routes;
@@ -56,6 +58,16 @@ fn main() {
         .enable_all()
         .build()
         .expect("创建运行时");
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--mcp-stdio") {
+        let result = runtime.block_on(mcp::stdio());
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        if let Err(error) = result {
+            eprintln!("本机 MCP 连接失败: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let result = runtime.block_on(run());
     runtime.shutdown_timeout(Duration::from_secs(1));
     if let Err(error) = result {
@@ -102,8 +114,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?;
     backup_before_npm(&paths)?;
-    // Persist the current schema only after preserving the original configuration.
-    machine::write_settings(&paths.config_file(), &settings)?;
     let interactive = std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal()
         && !std::env::args().any(|arg| arg == "--no-tui");
@@ -123,6 +133,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(sink.clone())
         .compact()
         .init();
+    let app = AppState::try_load(paths.root().join("data/cocos-build")).await?;
+    if settings.business.git_origins.is_none() {
+        // Trust only origins already on this machine at upgrade, before serving LAN writes.
+        let old = app.get_settings().await;
+        let origins = old
+            .projects
+            .iter()
+            .map(|p| &p.git_url)
+            .chain(
+                old.package_tasks
+                    .iter()
+                    .flat_map(|t| [&t.code_repo_url, &t.asset_repo_url]),
+            )
+            .filter_map(|url| git::http_origin(url))
+            .collect::<std::collections::BTreeSet<_>>();
+        settings.business.git_origins = Some(origins.into_iter().collect());
+    }
+    state::persist_json(&paths.config_file(), &settings).await?;
     let ips: Vec<IpAddr> = local_ip_address::list_afinet_netifas()
         .unwrap_or_default()
         .into_iter()
@@ -142,7 +170,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             &serde_json::json!({"pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"), "urls": urls}),
         )?,
     )?;
-    let app = AppState::load(paths.root().join("data/cocos-build")).await;
     app.set_git_config(settings.business.git_config().into())
         .await?;
     app.set_workspace_root(
@@ -160,6 +187,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mutations: Arc::new(Mutex::new(())),
         dialog: Arc::new(Mutex::new(())),
     };
+    #[cfg(target_os = "macos")]
+    let _mcp = if std::env::args_os().any(|arg| arg == "--enable-mcp") {
+        Some(mcp::start(&paths, app.clone())?)
+    } else {
+        None
+    };
+    services::preview::start(app.clone()).await?;
     let web_root = resolve_web_root();
     let public = public_router(app.clone()).merge(machine::router(machine)).route("/healthz", get(move || async move { axum::Json(serde_json::json!({"toolId": identity.tool_id, "version": env!("CARGO_PKG_VERSION"), "status": "ok"})) })).fallback(serve_web).layer(Extension(WebRoot(web_root.clone())));
     for url in &urls {
@@ -208,10 +242,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     process::stop_all();
     app.finish_shutdown().await?;
     ui_stop.store(true, Ordering::SeqCst);
+    // A detached macOS PTY can leave crossterm polling a closed descriptor.
+    // The server and jobs are already drained. Never hold the instance lock indefinitely.
     if let Some(handle) = ui
         && !handle.is_finished()
+        && tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .is_err()
     {
-        let _ = handle.await;
+        warn!("终端输入流已断开，结束等待");
     }
     info!("全部任务已停止，服务已退出");
     let _ = fs::remove_file(paths.root().join("instance.json"));
@@ -253,8 +292,14 @@ async fn termination_signal(interactive: bool) {
     }
     #[cfg(not(windows))]
     {
-        let _ = interactive;
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).expect("注册 SIGTERM");
+        let mut hup = signal(SignalKind::hangup()).expect("注册 SIGHUP");
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = hup.recv() => {},
+            _ = tokio::signal::ctrl_c(), if !interactive => {},
+        }
     }
 }
 
@@ -299,6 +344,7 @@ fn public_router(app: AppState) -> Router {
         .merge(routes::build::router())
         .merge(routes::package_tasks::router())
         .merge(routes::preps::router())
+        .merge(routes::preview::router())
         .merge(routes::task_groups::router())
         .layer(middleware::from_fn_with_state(
             app.clone(),

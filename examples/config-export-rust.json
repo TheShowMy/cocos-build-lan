@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "prep": {
+    "name": "配置拉取",
+    "description": "拉取配置使用",
+    "params": [
+      {
+        "name": "config_name",
+        "type": "select",
+        "valueSource": "runtime",
+        "optional": false,
+        "options": [
+          {
+            "id": "99ae5355-4bbe-44ba-87f0-a0c182d6ad6b",
+            "label": "外网h5-pro",
+            "value": "outer_pro"
+          },
+          {
+            "id": "fc9e61af-5b9b-4eb8-95c4-97f1ac373bf4",
+            "label": "外网h5-test",
+            "value": "outer_test"
+          },
+          {
+            "id": "794b5526-f10e-458d-834e-97fdbacd11f3",
+            "label": "公网-test",
+            "value": "public_test"
+          },
+          {
+            "id": "2839f478-82e7-4a3d-bac8-768abc29cd44",
+            "label": "拇指斗斗堂",
+            "value": "muzhi_ddt"
+          },
+          {
+            "id": "663422be-bbc5-4fe3-aadf-cebf9d55cdfa",
+            "label": "拇指百战斗斗堂",
+            "value": "muzhi_bzddt"
+          },
+          {
+            "id": "7387307b-d40c-49ec-a9af-9cca5e4f5037",
+            "label": "日本web",
+            "value": "japan_web"
+          },
+          {
+            "id": "df40d7f2-35cd-47bc-8e2b-6edf7bbeede6",
+            "label": "红包外网",
+            "value": "red_outer"
+          }
+        ],
+        "fixedValue": null
+      },
+      {
+        "name": "build_mode",
+        "type": "str",
+        "valueSource": "fixed",
+        "optional": false,
+        "options": [],
+        "fixedValue": "${build_mode}"
+      },
+      {
+        "name": "censor_switch",
+        "type": "str",
+        "valueSource": "fixed",
+        "optional": false,
+        "options": [],
+        "fixedValue": "${review_mode}"
+      },
+      {
+        "name": "test_branch",
+        "type": "str",
+        "valueSource": "runtime",
+        "optional": true,
+        "options": [],
+        "fixedValue": null
+      },
+      {
+        "name": "censor_branch",
+        "type": "str",
+        "valueSource": "runtime",
+        "optional": true,
+        "options": [],
+        "fixedValue": null
+      },
+      {
+        "name": "release_branch",
+        "type": "str",
+        "valueSource": "runtime",
+        "optional": true,
+        "options": [],
+        "fixedValue": null
+      }
+    ],
+    "runner": "exportConfig"
+  },
+  "files": []
+}

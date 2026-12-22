@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod preview;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub use cocos_build_lan_core::*;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -30,6 +33,8 @@ pub struct BusinessSettings {
     pub git_username: String,
     #[serde(default)]
     pub git_password: String,
+    #[serde(default)]
+    pub git_origins: Option<Vec<String>>,
     /// 构建工作区根目录；留空使用默认数据目录。请使用短路径（如 E:\lan-workspaces），
     /// 避免 Cocos Creator 因路径过长在自动图集步骤崩溃。
     #[serde(default)]
@@ -42,12 +47,14 @@ impl BusinessSettings {
         GitConfig {
             username: self.git_username.clone(),
             password: self.git_password.clone(),
+            origins: self.git_origins.clone().unwrap_or_default(),
         }
     }
 
     pub fn set_git_config(&mut self, git_config: GitConfig) {
         self.git_username = git_config.username;
         self.git_password = git_config.password;
+        self.git_origins = Some(git_config.origins);
     }
 }
 
@@ -55,4 +62,6 @@ impl BusinessSettings {
 pub struct GitConfig {
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub origins: Vec<String>,
 }

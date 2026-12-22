@@ -2,17 +2,17 @@
 
 [English](README.en.md)
 
-Windows x64 内网构建工具。一个 Rust 进程运行 TUI、Web 和构建任务，通过内网 npm 仓库交付完整程序。
+适用于 Windows x64 和 Apple 芯片 Mac 的内网 Cocos 构建工具。一个 Rust 服务提供 TUI、Web、正式打包和游戏预览。Ubuntu 网关独立提供已发布的游戏与配置。
 
 ## 运行
 
-部署机器安装 Node.js 22+、Git、uv 和所需 Cocos Creator，然后运行：
+构建机安装 Node.js 22+、Git 和所需版本的 Cocos Creator。配置导出使用包内的 Rust 程序。保留自定义 Python 准备脚本时还需安装 uv 和对应的 Python。用内网 npm 启动服务。
 
 ```powershell
 npx --yes --prefer-online --registry=http://192.168.2.33:4873 @tsixi/cocos-build-lan@latest
 ```
 
-显式查询 `latest`；正在运行的版本不会自行替换，下次启动使用仓库最新版本。需要固定版本时使用 `@0.2.3`。内网仓库不可用时先恢复网络，不依赖缓存是否恰好存在。
+启动时查询 `latest`，运行中的程序保持当前版本。固定版本时使用 `@0.3.3`。内网仓库不可用时先恢复网络，不依赖缓存是否恰好存在。
 
 TUI 显示本机和局域网地址、服务日志及任务关键进度。鼠标单击地址，或用 Tab/方向键选择后 Enter 打开；S 打开本机设置。空格暂停日志、PgUp/PgDn 翻页、End 恢复跟随。Q/Ctrl+C 先询问，确认后取消所有任务并退出。完整构建输出在 Web“构建日志”查看。`--no-tui` 使用普通日志模式，退出信号直接触发任务清理。
 
@@ -22,17 +22,29 @@ TUI 显示本机和局域网地址、服务日志及任务关键进度。鼠标�
 
 在服务机器访问本机地址或本机局域网地址，设置端口、Git 凭据、引擎路径和构建工作目录。远程访问上述区域会显示“请在服务启动的机器上访问设置。”；项目、飞书、任务参数及构建仍可远程管理，项目仍可选用已配置的引擎。
 
-- Git Token 只写不读。留空保留，填新值替换，显式勾选清除才删除。
-- 引擎可选择 `CocosCreator.exe`，也可手填安装目录或可执行文件完整路径。
+- Git Token 只写不读。留空保留，填新值替换，显式勾选清除才删除。仅向本机批准的仓库来源发送凭据。需要重定向的仓库请填写最终的克隆地址，包含服务要求的 `.git` 后缀。
+- 引擎可选择 `CocosCreator.exe` 或 `CocosCreator.app`，也可手填安装目录或可执行文件完整路径。
 - 工作目录支持系统目录窗口，必须存在且可写。推荐短路径，如 `D:\lan-workspaces`；切换不会搬移旧文件，可能需要重新初始化项目。
 - 活动任务期间不能修改引擎与工作目录。端口变更保存后下次启动生效。
-- 飞书配置仍开放给可信局域网用户。
+- 飞书机器人可在业务配置中管理，保存过的 webhook 在公开接口中留空。
+- 正式任务开始前检查已有改动、未推送提交和锁。遇到问题先保留工作区并检查日志，再决定是否手动清理。
+
+## 游戏预览
+
+管理端在 Mac mini 的 `44588` 端口。先配置项目，再在“游戏预览”中设置测试仓库、版本线与环境。选择上游分支后，从该分支的 `python/config/channel.json` 读取配置仓库。切换分支后需重新选择渠道和配置分支。
+
+- 完整构建会合并基础分支、同步子模块，按原规则推送测试分支，并发布游戏和配置。
+- 拉取配置只更新导出缓存。更新配置会复用当前游戏，重新发布配置及运行时设置。发布成功后资源版本递增。
+- 预览与正式任务共用一个串行队列。预览按执行 ID 取消。冻结后停止该版本线新任务，已发布文件仍可访问。
+- 正式包继续通过 Git 交付。Ubuntu 预览网关在 `43148` 提供 `/{project}/{versionLine}/{env}/entry/`、`view/`、`db/`。详情见[部署与切换说明](docs/preview-deployment.md)。
 
 ## 数据与日志
 
-`tool.json` 中的 `tool_id` 不变。默认数据位置仍是系统本地应用数据目录下 `lan-toolkit/<tool_id>/`，保留 `config/tool-settings.json`、`data/cocos-build/` 和 `logs/server.log`。配置、工作区和日志不放在 npm 安装目录中，删除 npm 缓存不会删除业务数据。
+`tool.json` 中的 `tool_id` 不变。默认数据位置沿用各平台的应用数据目录，保留 `config/tool-settings.json`、`data/cocos-build/` 和 `logs/server.log`。配置、工作区和日志不放在 npm 安装目录中，删除 npm 缓存不会删除业务数据。
 
 首次 npm 版本启动会把已有配置和运行态备份到数据目录的 `backups/before-npm-0.2/`，随后从配置中移除废弃更新字段。旧 releases/staging 文件不会再被使用，也不会自动清理用户磁盘文件。
+
+读取已有的 `data/cocos-build/settings.json` 失败时，服务停止启动并保留原文件。先复制现场，根据报错位置修复 JSON 或恢复已核对的备份，再重新启动。
 
 `COCOS_BUILD_LAN_DATA_ROOT` 可指定独立数据根目录进行测试；不要在正常升级时变更它。
 
@@ -52,22 +64,26 @@ dx serve --package cocos-build-lan-app
 
 - `tool-server`：Web API、TUI、任务与受控子进程。
 - `tool-app`：现有 Dioxus Web 业务界面。
-- `tool-contract`：本机配置类型。
+- `tool-contract` 包含本机配置及预览接口类型。
+- `preview-store` 提供对象存储客户端和独立预览网关。
 - `tool-core`：工具身份、数据路径及活动任务保护。
 - `obfuscation-cli`：原有混淆实现；长时间混淆通过受控工作进程执行。
 
 ## 发布
 
-```powershell
-./scripts/build-npm-release.ps1
-# 使用已登录的内网 npm 账户发布测试标签：
-./scripts/publish-npm-release.ps1 -Tag next
+Apple 芯片 Mac 上需安装 cargo-xwin 和 Windows MSVC 目标，准备含导出器固定提交的游戏源码副本。Windows 构建机可用 `scripts/build-npm-release.ps1` 构建本平台分包。统一发布前要把两个平台的归档和统一入口放在同一台机器的 `dist/`。
+
+```bash
+export COCOS_EXPORT_SOURCE=/path/to/ddt2Core
+node scripts/release.mjs build darwin-arm64
+node scripts/release.mjs build win32-x64
+node scripts/release.mjs next
 npx --yes --prefer-online --registry=http://192.168.2.33:4873 @tsixi/cocos-build-lan@next
-# 冷启动验收后提升同一版本，不重新打包：
-./scripts/publish-npm-release.ps1 -Tag latest
+# 两个平台冷启动验收通过后，提升同一批归档
+node scripts/release.mjs latest
 ```
 
-同时调整 Cargo 工作区和 `npm/package.json` 版本。构建脚本校验版本、资源、包体积及敏感数据排除，输出 `dist/tsixi-cocos-build-lan-<version>.tgz`。`-SkipBuild` 只用于打包已核验的同版本产物。npm 登录凭据不写入仓库。
+同步修改 Cargo 工作区、`npm/package.json` 及两项 optionalDependencies 版本。保留 npm 可选依赖。发布前检查版本、只读资源、包体和敏感文件。平台包先发布，最后发布统一入口。提升前比对三份归档和仓库 `next` 的 SHA-512。构建和部署凭据不写入仓库。
 
 ## 验证
 
