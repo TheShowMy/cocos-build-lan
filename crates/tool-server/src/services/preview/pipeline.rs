@@ -221,6 +221,67 @@ pub(super) async fn cleanup(state: &AppState, task: &Execution) {
     }
 }
 
+pub(super) async fn remove_branch_runs(state: &AppState, env_id: &str) -> Result<(), AppError> {
+    let preview = state.workspaces_dir().join("preview");
+    let runs = preview.join("runs");
+    if preview.is_symlink() || runs.is_symlink() {
+        return Err(AppError::conflict("预览工作区路径异常，已保留原件"));
+    }
+    if !runs.try_exists()? {
+        return Ok(());
+    }
+    let known = data(state)
+        .await?
+        .tasks
+        .iter()
+        .filter(|t| t.env_id == env_id)
+        .map(|t| t.id.clone())
+        .collect::<HashSet<_>>();
+    let mut entries = fs::read_dir(runs).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let Ok(uuid) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        let id = uuid.to_string();
+        let root = entry.path();
+        if root != run_dir(state, &id)? {
+            continue;
+        }
+        if !entry.file_type().await?.is_dir() {
+            if known.contains(&id) {
+                return Err(AppError::conflict("预览副本目录异常，已保留原件"));
+            }
+            continue;
+        }
+        // The extra marker also covers failed runs older than the history limit.
+        let marker = root.join(".branch");
+        let belongs = if marker.try_exists()? && !marker.is_symlink() {
+            fs::read_to_string(&marker).await? == env_id
+        } else {
+            known.contains(&id)
+        };
+        if !belongs && !known.contains(&id) {
+            continue;
+        }
+        let owner = root.join(".owner");
+        let repo = root.join("project");
+        if !belongs
+            || owner.is_symlink()
+            || fs::read_to_string(&owner).await?.trim() != id
+            || repo.is_symlink()
+            || repo.join(".git").is_symlink()
+            || repo.join(".git/index.lock").try_exists()?
+            || repo.join(".git/HEAD.lock").try_exists()?
+        {
+            return Err(AppError::conflict(format!(
+                "预览副本 {id} 正被占用或归属不明，已保留原件"
+            )));
+        }
+        fs::remove_dir_all(&root).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn prepare(
     state: &AppState,
     task: &Execution,
@@ -256,7 +317,7 @@ pub(super) async fn prepare(
         let prior = storage.manifest(&input.scope).await?;
         let previous = prior.current();
         if !full && previous.is_none() {
-            return Err(AppError::validation("该环境尚未发布，请先完整构建"));
+            return Err(AppError::validation("该分支尚未发布，请先完整构建"));
         }
         let local = {
             let doc = data(state).await?;
@@ -285,6 +346,7 @@ pub(super) async fn prepare(
     fs::create_dir_all(root.parent().unwrap()).await?;
     fs::create_dir(&root).await?;
     fs::write(root.join(".owner"), id).await?;
+    fs::write(root.join(".branch"), &env.id).await?;
     let repo = root.join("project");
     phase(state, id, 10, "创建预览工作区").await?;
     repository::checkout(state, input, &creds, &heads, &repo).await?;
@@ -424,6 +486,7 @@ pub(super) async fn prepare(
     storage
         .stage(&p, game.as_deref(), &db, serde_json::to_vec(&settings)?)
         .await?;
+    branches::sync_directory(state).await?;
     Ok(Prepared::Staged(Box::new((storage, p))))
 }
 

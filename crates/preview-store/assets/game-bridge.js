@@ -5,6 +5,9 @@
 (function () {
   "use strict";
 
+  // Only the debug page embeds the game. Direct entry keeps Cocos untouched.
+  if (window.parent === window) return;
+
   var ready = false;
   var pending = [];
   var nodeCounter = 0;

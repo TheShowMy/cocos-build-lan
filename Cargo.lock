@@ -649,7 +649,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cocos-build-lan-app"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cocos-build-lan-contract",
  "dioxus",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "cocos-build-lan-contract"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "cocos-build-lan-core",
  "serde",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "cocos-build-lan-core"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "directories",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "cocos-build-lan-server"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "preview-store"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-util",

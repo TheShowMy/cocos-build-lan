@@ -1,3 +1,4 @@
+mod branches;
 mod pipeline;
 mod repository;
 mod worker;
@@ -10,7 +11,7 @@ use std::{
 
 use chrono::{Local, NaiveTime};
 use cocos_build_lan_contract::preview::*;
-use preview_store::{Store, valid_name};
+use preview_store::{DirectoryEntry, Store, valid_name};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, Notify, OnceCell};
 use uuid::Uuid;
@@ -21,6 +22,7 @@ use crate::{
     models::{AppSettings, PublicSettingsUpdate},
     state::{AppState, persist_json},
 };
+pub use branches::{add_branch, delete_branch};
 #[cfg(target_os = "macos")]
 pub(crate) use repository::repair_missing;
 pub use repository::{branches, channels};
@@ -35,6 +37,8 @@ pub struct Preview {
     data: OnceCell<Mutex<Document>>,
     wakeup: Notify,
     discovery: Mutex<()>,
+    directory: Mutex<Option<Vec<DirectoryEntry>>>,
+    maintenance: Mutex<()>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -45,6 +49,7 @@ struct Document {
     /// Only unfinished runs need their parameter snapshot.
     inputs: BTreeMap<String, Inputs>,
     published: Vec<Published>,
+    deleting: Vec<String>,
     resource_seeds: BTreeMap<String, u32>,
     last_schedule: Option<String>,
 }
@@ -97,18 +102,21 @@ impl Document {
         kind: Kind,
         scheduled: bool,
     ) -> Result<Execution, AppError> {
+        if self.deleting.iter().any(|id| id == env_id) {
+            return Err(AppError::conflict("该分支正在删除，请完成清理后再添加"));
+        }
         let env = self
             .catalog
             .environments
             .iter()
             .find(|e| e.id == env_id)
-            .ok_or_else(|| AppError::not_found("预览环境不存在"))?;
+            .ok_or_else(|| AppError::not_found("预览分支不存在"))?;
         let (project, line) = self
             .catalog
             .parents(env)
-            .ok_or_else(|| AppError::validation("缺少版本线或项目"))?;
+            .ok_or_else(|| AppError::validation("预览分支缺少对应的项目"))?;
         if line.frozen {
-            return Err(AppError::conflict("版本线已冻结"));
+            return Err(AppError::conflict("该预览已冻结"));
         }
         let cfg = settings
             .projects
@@ -234,6 +242,7 @@ pub async fn dashboard(state: &AppState) -> Result<Dashboard, AppError> {
         catalog: d.catalog.clone(),
         tasks: d.tasks.iter().rev().cloned().collect(),
         published: d.published.clone(),
+        deleting: d.deleting.clone(),
         last_schedule: d.last_schedule.clone(),
         store_configured: store_path(state).is_file(),
     })
@@ -336,7 +345,7 @@ fn validate_catalog(c: &mut Catalog, old: &Catalog, s: &AppSettings) -> Result<(
             || !line_ids.contains(&env.version_line_id)
             || !names.insert((&env.version_line_id, env.name.to_lowercase()))
         {
-            return Err(AppError::validation("环境路径重复或环境参数无效"));
+            return Err(AppError::validation("预览路径重复或分支参数无效"));
         }
     }
     for line in old.lines.iter().filter(|l| l.frozen) {
@@ -369,6 +378,7 @@ pub async fn configure(state: &AppState, mut c: Catalog) -> Result<Dashboard, Ap
     let previous = data(state).await?.catalog.clone();
     let settings = state.get_settings().await;
     validate_catalog(&mut c, &previous, &settings)?;
+    branches::check_edit(&previous, &c)?;
     for e in &c.environments {
         if previous.environments.iter().any(|old| old == e) {
             continue;
@@ -389,12 +399,25 @@ pub async fn configure(state: &AppState, mut c: Catalog) -> Result<Dashboard, Ap
         for task in next.tasks.iter().filter(|t| t.status.active()) {
             let env = c.environments.iter().find(|e| e.id == task.env_id);
             if env.and_then(|e| c.scope(e)).as_ref() != Some(&task.scope)
+                || env
+                    != next
+                        .catalog
+                        .environments
+                        .iter()
+                        .find(|e| e.id == task.env_id)
                 || (task.status == Status::Running
                     && env
                         .and_then(|e| c.parents(e))
                         .is_some_and(|(_, l)| l.frozen))
             {
-                return Err(AppError::conflict("环境仍有任务，请先等待完成或取消"));
+                return Err(AppError::conflict("预览分支仍有任务，请先等待完成或取消"));
+            }
+        }
+        for id in &next.deleting {
+            if c.environments.iter().find(|e| &e.id == id)
+                != next.catalog.environments.iter().find(|e| &e.id == id)
+            {
+                return Err(AppError::conflict("分支正在删除，无法编辑"));
             }
         }
         c.revision += 1;

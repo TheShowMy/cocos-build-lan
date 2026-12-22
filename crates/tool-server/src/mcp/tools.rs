@@ -62,7 +62,7 @@ pub(super) fn list() -> Vec<Value> {
     vec![
         tool(
             "status",
-            "查看已保存方案、预览环境、队列和受管工作目录 ID。",
+            "查看已保存方案、预览分支、队列和受管工作目录 ID。",
             json!({}),
         ),
         tool(
@@ -77,7 +77,7 @@ pub(super) fn list() -> Vec<Value> {
         ),
         tool(
             "run_preview",
-            "按已保存环境入队。完整构建可能推送 Git、发送通知及发布资源。",
+            "按已保存预览分支的 ID 入队。完整构建可能推送 Git、发送通知及发布资源。",
             json!({"environment":string,"kind":{"type":"string","enum":["build","config_pull","config_update"]}}),
         ),
         tool(
@@ -115,6 +115,7 @@ pub(super) async fn invoke(state: &AppState, tool: Tool) -> Result<Value, AppErr
                 .catalog
                 .environments
                 .iter()
+                .filter(|e| !doc.deleting.contains(&e.id))
                 .map(|e| {
                     json!({"id":e.id,"scope":doc.catalog.scope(e),
                 "branch":e.branch,"frozen":doc.catalog.parents(e).is_none_or(|(_,l)|l.frozen)})

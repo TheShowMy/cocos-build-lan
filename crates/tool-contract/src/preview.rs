@@ -36,6 +36,17 @@ pub struct Environment {
     #[serde(default)]
     pub remark: String,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddBranch {
+    pub revision: u64,
+    pub project_id: String,
+    pub branch: String,
+    pub config_name: String,
+    pub config_branch: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Catalog {
@@ -48,6 +59,11 @@ pub struct Catalog {
     pub bot_ids: Vec<String>,
 }
 impl Catalog {
+    pub fn for_project<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Environment> {
+        self.environments
+            .iter()
+            .filter(move |e| self.parents(e).is_some_and(|(p, _)| p.project_id == id))
+    }
     pub fn parents(&self, env: &Environment) -> Option<(&PreviewProject, &VersionLine)> {
         let line = self.lines.iter().find(|l| l.id == env.version_line_id)?;
         let project = self
@@ -153,6 +169,8 @@ pub struct Dashboard {
     pub catalog: Catalog,
     pub tasks: Vec<Execution>,
     pub published: Vec<Published>,
+    #[serde(default)]
+    pub deleting: Vec<String>,
     pub last_schedule: Option<String>,
     pub store_configured: bool,
 }

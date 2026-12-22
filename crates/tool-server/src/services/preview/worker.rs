@@ -23,6 +23,12 @@ pub async fn start(state: AppState) -> Result<(), AppError> {
             if let Err(e) = reconcile(&scheduler).await {
                 warn!(%e,"核实预览清单失败");
             }
+            if store_path(&scheduler).is_file()
+                && let Ok(_operation) = scheduler.operation().await
+                && let Err(e) = branches::sync_directory(&scheduler).await
+            {
+                warn!(%e,"同步预览目录失败");
+            }
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
@@ -135,12 +141,11 @@ async fn schedule(state: &AppState, now: DateTime<Local>) -> Result<(), AppError
             .iter()
             .filter(|l| !l.frozen && l.project_id == p.project_id)
         {
-            for e in current
-                .catalog
-                .environments
-                .iter()
-                .filter(|e| e.version_line_id == l.id)
-            {
+            for e in current.catalog.environments.iter().filter(|e| {
+                e.version_line_id == l.id
+                    && e.branch == "master"
+                    && !current.deleting.contains(&e.id)
+            }) {
                 if next
                     .tasks
                     .iter()
@@ -149,7 +154,7 @@ async fn schedule(state: &AppState, now: DateTime<Local>) -> Result<(), AppError
                     continue;
                 }
                 if let Err(err) = next.enqueue(&settings, &e.id, Kind::Build, true) {
-                    warn!(%err,"跳过未配置的预览环境")
+                    warn!(%err,"跳过未配置的预览分支")
                 }
             }
         }
@@ -263,6 +268,7 @@ async fn run_claimed(state: &AppState, id: &str) -> Result<(), AppError> {
         .await?;
         return pipeline::append(state, id, VERIFYING).await;
     }
+    let maintenance = state.preview.maintenance.lock().await;
     let mut status = status;
     change(state, |d| {
         if let Some((_, p)) = &published {
@@ -289,6 +295,7 @@ async fn run_claimed(state: &AppState, id: &str) -> Result<(), AppError> {
     if status == Status::Success || status == Status::Skipped {
         pipeline::cleanup(state, &task).await;
     }
+    drop(maintenance);
     if task.kind == Kind::Build && status != Status::Skipped {
         notify(state, &inputs, id, status.label()).await;
     }
@@ -336,7 +343,7 @@ pub(super) async fn notify(state: &AppState, input: &Inputs, id: &str, label: &s
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::models::Project;
     pub(crate) async fn fixture() -> (tempfile::TempDir, AppState) {
@@ -450,12 +457,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daily_run_is_deduplicated_and_frozen_lines_are_skipped() {
+    async fn daily_run_only_schedules_master_once_and_skips_frozen_lines() {
         let (_tmp, s) = fixture().await;
+        change(&s, |d| {
+            let mut temp = d.catalog.environments[0].clone();
+            temp.branch = "release/临时".into();
+            temp.id = "temp".into();
+            d.catalog.environments.push(temp);
+            Ok(())
+        })
+        .await
+        .unwrap();
         let now = Local::now();
         schedule(&s, now).await.unwrap();
         schedule(&s, now).await.unwrap();
         assert_eq!(dashboard(&s).await.unwrap().tasks.len(), 1);
+        assert_eq!(dashboard(&s).await.unwrap().tasks[0].branch, "master");
         change(&s, |d| {
             d.catalog.lines[0].frozen = true;
             Ok(())
@@ -555,7 +572,11 @@ async fn live_red_preview() -> Result<(), AppError> {
         version: "1.0.0".into(),
         remark: String::new(),
     }];
-    configure(&state, c).await?;
+    change(&state, |d| {
+        d.catalog = c;
+        Ok(())
+    })
+    .await?;
     let mut game = None;
     for kind in [Kind::Build, Kind::ConfigPull, Kind::ConfigUpdate] {
         let task = enqueue(&state, "e", kind).await?;
@@ -618,10 +639,25 @@ async fn live_migrated_previews() -> Result<(), AppError> {
                 .is_empty()
         );
     }
-    for name in ["preview-store.json", "preview-templates"] {
-        if !test_root.join(name).exists() {
-            std::os::unix::fs::symlink(data_dir.join(name), test_root.join(name))?;
-        }
+    // The public directory belongs to a bucket, not an individual scope.
+    // A test prefix alone cannot isolate this test from the production index.
+    let test_store = PathBuf::from(std::env::var("CBL_TEST_SECRETS").unwrap())
+        .join("builder.json")
+        .canonicalize()?;
+    assert_ne!(
+        test_store,
+        data_dir.join("preview-store.json").canonicalize()?
+    );
+    let local_store = test_root.join("preview-store.json");
+    if !local_store.exists() {
+        std::os::unix::fs::symlink(&test_store, &local_store)?;
+    }
+    assert_eq!(local_store.canonicalize()?, test_store);
+    if !test_root.join("preview-templates").exists() {
+        std::os::unix::fs::symlink(
+            data_dir.join("preview-templates"),
+            test_root.join("preview-templates"),
+        )?;
     }
     let e = doc
         .catalog

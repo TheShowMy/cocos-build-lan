@@ -37,7 +37,7 @@ services:
       driver: local
       options: {max-size: "10m", max-file: "3"}
   gateway:
-    image: cocos-preview-gateway:0.3.2
+    image: cocos-preview-gateway:0.4.0
     build: .
     depends_on:
       seaweedfs:

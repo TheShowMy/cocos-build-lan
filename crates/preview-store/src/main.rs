@@ -6,6 +6,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::{StreamExt, stream};
 use preview_store::{Release, Store, StoreConfig, valid_key, valid_scope};
 use serde::Deserialize;
 use serde_json::json;
@@ -49,6 +50,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     };
     let router = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Html(include_str!("../assets/directory.html")),
+                )
+            }),
+        )
+        .route("/_preview/list", get(directory))
         .route("/healthz", get(health))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route(
@@ -72,6 +83,49 @@ async fn health(State(app): State<App>) -> StatusCode {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+async fn directory(State(app): State<App>) -> Result<Response, StatusCode> {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let entries = tokio::time::timeout(Duration::from_secs(5), app.store.directory())
+        .await
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)?;
+    let mut results = stream::iter(entries)
+        .map(|entry| {
+            let store = &app.store;
+            async move {
+                match tokio::time::timeout(Duration::from_secs(5), store.available(&entry.scope))
+                    .await
+                {
+                    Ok(Ok(Some(manifest))) => {
+                        let release = manifest.current().unwrap();
+                        Ok(Some(json!({
+                            "project":entry.project, "branch":entry.branch, "scope":entry.scope,
+                            "version":release.version, "resource":release.resource,
+                            "publishedAt":manifest.last_modified
+                        })))
+                    }
+                    Ok(Ok(None)) => Ok(None),
+                    _ => Err(()),
+                }
+            }
+        })
+        .buffered(8);
+    let mut items = Vec::new();
+    let mut partial = false;
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(Some(item)) => items.push(item),
+            Ok(None) => {}
+            Err(()) => partial = true,
+        }
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({"items":items,"partial":partial})),
+    )
+        .into_response())
 }
 
 fn allowed(method: &Method, action: &str) -> bool {
@@ -121,7 +175,7 @@ async fn proxy(
         return offline();
     };
     if !response.status().is_success() {
-        return error(response.status(), "环境不可用或已冻结");
+        return error(response.status(), "预览分支不可用或已冻结");
     }
     let Ok(data) = response.json::<serde_json::Value>().await else {
         return offline();
@@ -152,7 +206,7 @@ async fn asset(
     serve(&app, &format!("{p}/{l}/{e}"), &a, &f, range).await
 }
 
-fn page(scope: &str, area: &str, release: &Release) -> Html<String> {
+fn page(scope: &str, area: &str, release: &Release, name: &str) -> Html<String> {
     let template = if area == "view" {
         include_str!("../assets/preview-page.html")
     } else {
@@ -160,14 +214,21 @@ fn page(scope: &str, area: &str, release: &Release) -> Html<String> {
     };
     Html(
         template
-            .replace("{{ENV_NAME}}", scope.rsplit('/').next().unwrap_or_default())
             .replace("{{ENV_ID}}", scope)
             .replace("{{GAME_URL}}", &format!("/{scope}/entry/"))
             .replace("{{VIEW_URL}}", &format!("/{scope}/view/"))
             .replace("{{DESIGN_WIDTH}}", &release.width.to_string())
             .replace("{{DESIGN_HEIGHT}}", &release.height.to_string())
             .replace("{{API_BASE_URL}}", &format!("/_preview/{scope}"))
-            .replace("{{VERSION}}", &release.version),
+            .replace("{{VERSION}}", &release.version)
+            // Display names only occur in HTML text nodes, never in scripts.
+            .replace(
+                "{{ENV_NAME}}",
+                &name
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;"),
+            ),
     )
 }
 
@@ -199,9 +260,16 @@ async fn serve(
         return Err(missing);
     };
     if file.is_empty() {
+        let name = tokio::time::timeout(Duration::from_secs(2), app.store.directory())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|entries| entries.into_iter().find(|e| e.scope == scope))
+            .map(|e| format!("{} / {}", e.project, e.branch))
+            .unwrap_or_else(|| scope.to_owned());
         return Ok((
             [(header::CACHE_CONTROL, "no-store")],
-            page(scope, area, release),
+            page(scope, area, release, &name),
         )
             .into_response());
     }
@@ -312,6 +380,38 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&data).unwrap()["error"]["message"],
             "构建机离线"
         );
+    }
+
+    #[test]
+    fn branch_titles_are_html_text_only() {
+        let release = Release {
+            execution: uuid::Uuid::nil(),
+            game: uuid::Uuid::nil(),
+            version: "1.0.0".into(),
+            resource: 1,
+            width: 1280,
+            height: 720,
+            upstream: String::new(),
+            infra: String::new(),
+            config: String::new(),
+        };
+        for area in ["view", "home"] {
+            let html = page(
+                "red/1.0.0/red",
+                area,
+                &release,
+                "红包版 / feature/<img>&{{VERSION}}",
+            )
+            .0;
+            assert!(html.contains("<title>红包版 / feature/&lt;img&gt;&amp;{{VERSION}}"));
+            assert!(!html.contains("feature/<img>"));
+            assert!(
+                !html
+                    .split("<script>")
+                    .skip(1)
+                    .any(|js| js.contains("feature/"))
+            );
+        }
     }
 
     #[test]

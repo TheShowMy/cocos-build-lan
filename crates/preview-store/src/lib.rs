@@ -1,7 +1,8 @@
-//! One writer publishes immutable trees. The only mutable object is current.json.
+//! One writer publishes immutable trees. Only current.json selects a live release.
 //! Neither SSH credentials nor signed URLs are part of a public response.
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, Response, StatusCode, header};
+use rusty_s3::actions::{DeleteObjectsResponse, ObjectIdentifier};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle, actions::ListObjectsV2};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path, time::Duration};
@@ -10,6 +11,7 @@ use uuid::Uuid;
 const TTL: Duration = Duration::from_secs(120);
 const PARALLEL: usize = 8;
 const RETAIN: usize = 3;
+const DIRECTORY: &str = "_preview/directory.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,6 +74,16 @@ pub fn valid_scope(scope: &str) -> bool {
     scope.split('/').count() == 3 && scope.split('/').all(valid_name)
 }
 
+/// No repository URLs, machine settings or credentials enter the directory.
+/// A directory entry alone never makes a preview public.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryEntry {
+    pub scope: String,
+    pub project: String,
+    pub branch: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
@@ -90,6 +102,8 @@ pub struct Manifest {
     pub releases: Vec<Release>,
     #[serde(skip)]
     etag: Option<String>,
+    #[serde(skip)]
+    pub last_modified: Option<String>,
 }
 impl Manifest {
     pub fn current(&self) -> Option<&Release> {
@@ -189,6 +203,39 @@ impl Store {
             status => Err(Error::Status(status)),
         }
     }
+    fn etag(resp: &Response) -> Result<String> {
+        resp.headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .ok_or(Error::Invalid)
+    }
+    pub async fn directory(&self) -> Result<Vec<DirectoryEntry>> {
+        let Some(resp) = self.read(DIRECTORY, None).await? else {
+            return Ok(Vec::new());
+        };
+        let entries: Vec<DirectoryEntry> = serde_json::from_slice(&resp.bytes().await?)?;
+        if entries.iter().any(|e| !valid_scope(&e.scope)) {
+            return Err(Error::Invalid);
+        }
+        Ok(entries)
+    }
+    pub async fn sync_directory(&self, entries: &[DirectoryEntry]) -> Result<()> {
+        if entries.iter().any(|e| !valid_scope(&e.scope)) {
+            return Err(Error::Invalid);
+        }
+        let bytes = serde_json::to_vec(entries)?;
+        let previous = if let Some(resp) = self.read(DIRECTORY, None).await? {
+            let tag = Self::etag(&resp)?;
+            if resp.bytes().await?.as_ref() == bytes {
+                return Ok(());
+            }
+            Some(tag)
+        } else {
+            None
+        };
+        self.put(DIRECTORY, bytes, previous.as_deref()).await
+    }
     pub async fn manifest(&self, scope: &str) -> Result<Manifest> {
         if !valid_scope(scope) {
             return Err(Error::Invalid);
@@ -196,12 +243,12 @@ impl Store {
         let Some(resp) = self.read(&format!("{scope}/current.json"), None).await? else {
             return Ok(Manifest::default());
         };
-        let tag = resp
+        let tag = Self::etag(&resp)?;
+        let modified = resp
             .headers()
-            .get(header::ETAG)
+            .get(header::LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
-            .ok_or(Error::Invalid)?
-            .to_owned();
+            .map(str::to_owned);
         let mut m: Manifest = serde_json::from_slice(&resp.bytes().await?)?;
         if m.releases.is_empty()
             || m.releases.len() > RETAIN
@@ -210,7 +257,32 @@ impl Store {
             return Err(Error::Invalid);
         }
         m.etag = Some(tag);
+        m.last_modified = modified;
         Ok(m)
+    }
+
+    /// The gateway needs only Read, even for the public directory.
+    pub async fn available(&self, scope: &str) -> Result<Option<Manifest>> {
+        let m = self.manifest(scope).await?;
+        if m.current().is_none() {
+            return Ok(None);
+        }
+        for (area, file) in [
+            ("entry", "index.html"),
+            ("entry", "src/settings.json"),
+            ("db", "db-manifest.json"),
+        ] {
+            let key = m.object(scope, area, file)?;
+            let url = self.bucket.head_object(Some(&self.creds), &key).sign(TTL);
+            let status = self.http.head(url).send().await?.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(Error::Status(status));
+            }
+        }
+        Ok(Some(m))
     }
     async fn put(&self, key: &str, bytes: Vec<u8>, previous: Option<&str>) -> Result<()> {
         if !valid_key(key) {
@@ -321,11 +393,69 @@ impl Store {
         }
         let protected = current.protected();
         let prefix = format!("{}/runs/", p.scope);
+        let stale = self
+            .keys(&prefix)
+            .await?
+            .into_iter()
+            .filter(|key| {
+                key.strip_prefix(&prefix)
+                    .and_then(|s| s.split_once('/'))
+                    .and_then(|(id, _)| Uuid::parse_str(id).ok())
+                    .is_some_and(|id| !protected.contains(&id))
+            })
+            .collect();
+        self.remove_objects(stale).await
+    }
+
+    /// Remove visibility before removing files. Retrying after interruption is
+    /// safe even if only the immutable objects remain. Never accept a raw prefix.
+    pub async fn purge(&self, scope: &str, expected: Option<Uuid>) -> Result<usize> {
+        let m = self.manifest(scope).await?;
+        let prefix = format!("{scope}/");
+        let marker = format!("{prefix}current.json");
+        let runs = format!("{prefix}runs/");
+        if m.current().is_some_and(|r| Some(r.execution) != expected) {
+            return Err(Error::Invalid);
+        }
+        let mut keys = self.keys(&prefix).await?;
+        keys.retain(|k| k != &marker);
+        if keys.iter().any(|k| {
+            k.strip_prefix(&runs)
+                .and_then(|s| s.split_once('/'))
+                .is_none_or(|(id, _)| Uuid::parse_str(id).is_err())
+        }) {
+            return Err(Error::Invalid);
+        }
+        if let Some(tag) = m.etag {
+            let mut action = self.bucket.delete_object(Some(&self.creds), &marker);
+            action.headers_mut().insert("if-match", tag.as_str());
+            let status = self
+                .http
+                .delete(action.sign(TTL))
+                .header(header::IF_MATCH, tag.as_str())
+                .send()
+                .await?
+                .status();
+            if !status.is_success() {
+                return Err(Error::Status(status));
+            }
+        }
+        if self.manifest(scope).await?.current().is_some() {
+            return Err(Error::Invalid);
+        }
+        let count = self.remove_objects(keys).await?;
+        if !self.keys(&prefix).await?.is_empty() {
+            return Err(Error::Verify("分支仍有残留对象，请重试删除".into()));
+        }
+        Ok(count)
+    }
+
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
         let mut token = None;
-        let mut stale = Vec::new();
+        let mut keys = Vec::new();
         loop {
             let mut list = self.bucket.list_objects_v2(Some(&self.creds));
-            list.with_prefix(&prefix);
+            list.with_prefix(prefix);
             if let Some(t) = token {
                 list.with_continuation_token(t)
             }
@@ -336,35 +466,44 @@ impl Store {
             let page =
                 ListObjectsV2::parse_response(&result.text().await?).map_err(|_| Error::Invalid)?;
             for item in page.contents {
-                if let Some((id, _)) = item
-                    .key
-                    .strip_prefix(&prefix)
-                    .and_then(|s| s.split_once('/'))
-                    && let Ok(id) = Uuid::parse_str(id)
-                    && !protected.contains(&id)
-                    && valid_key(&item.key)
-                {
-                    stale.push(item.key);
+                if !item.key.starts_with(prefix) || !valid_key(&item.key) {
+                    return Err(Error::Invalid);
                 }
+                keys.push(item.key);
             }
             token = page.next_continuation_token;
             if token.is_none() {
                 break;
             }
         }
+        Ok(keys)
+    }
+    async fn remove_objects(&self, stale: Vec<String>) -> Result<usize> {
         let count = stale.len();
-        stream::iter(stale)
-            .map(Ok)
-            .try_for_each_concurrent(PARALLEL, |k| async move {
-                let url = self.bucket.delete_object(Some(&self.creds), &k).sign(TTL);
-                let response = self.http.delete(url).send().await?;
-                if response.status().is_success() {
-                    Ok(())
-                } else {
-                    Err(Error::Status(response.status()))
-                }
-            })
-            .await?;
+        for batch in stale.chunks(500) {
+            let objects: Vec<_> = batch.iter().cloned().map(ObjectIdentifier::new).collect();
+            let action = self
+                .bucket
+                .delete_objects(Some(&self.creds), objects.iter());
+            let url = action.sign(TTL);
+            let (body, checksum) = action.body_with_md5();
+            let res = self
+                .http
+                .post(url)
+                .header("content-md5", checksum)
+                .header(header::CONTENT_TYPE, "application/xml")
+                .body(body)
+                .send()
+                .await?;
+            if !res.status().is_success() {
+                return Err(Error::Status(res.status()));
+            }
+            let result =
+                DeleteObjectsResponse::parse(&res.text().await?).map_err(|_| Error::Invalid)?;
+            if !result.errors.is_empty() || result.deleted.len() != objects.len() {
+                return Err(Error::Verify("部分预览对象清理失败，请重试".into()));
+            }
+        }
         Ok(count)
     }
 }
@@ -447,12 +586,27 @@ mod live {
         let r = store("reader");
         let gateway = std::env::var("CBL_GATEWAY").unwrap();
         let scope = format!("check/1.0/{}", Uuid::new_v4());
+        let entry = DirectoryEntry {
+            scope: scope.clone(),
+            project: "预览测试".into(),
+            branch: "临时/功能".into(),
+        };
+        let mut directory = w.directory().await?;
+        directory.push(entry.clone());
+        w.sync_directory(&directory).await?;
+        assert_eq!(r.directory().await?, directory);
+        assert!(r.available(&scope).await?.is_none());
+        assert!(r.keys(&format!("{scope}/")).await.is_err());
         let temp = tempfile::tempdir()?;
         let game = temp.path().join("game");
         let db = temp.path().join("db");
         fs::create_dir_all(game.join("assets"))?;
         fs::create_dir_all(&db)?;
         fs::write(game.join("assets/测试 +#.txt"), b"123")?;
+        // Cross both S3 listing and multi-delete page boundaries.
+        for i in 0..1001 {
+            fs::write(game.join(format!("assets/file-{i}.txt")), b"x")?;
+        }
         fs::write(game.join("index.html"), b"<body>preview</body>")?;
         fs::write(db.join("db-manifest.json"), b"{}")?;
         assert!(matches!(
@@ -507,6 +661,25 @@ mod live {
             garbage += w.collect(&p).await?;
         }
         assert!(garbage >= 2);
+        let available = r.available(&scope).await?.unwrap();
+        let last = available.current().unwrap().execution;
+        assert!(available.last_modified.is_some());
+        let list = reqwest::get(format!("{gateway}/_preview/list"))
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        assert!(
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["scope"] == scope
+                    && v["project"] == entry.project
+                    && v["branch"] == entry.branch
+                    && v["resource"] == 5
+                    && v["publishedAt"].is_string()
+                    && v.get("upstream").is_none())
+        );
         let base = format!("{gateway}/{scope}");
         for (path, expected) in [
             ("entry/", "GET_SCENE_TREE".to_owned()),
@@ -541,18 +714,32 @@ mod live {
                 404
             );
         }
-        // Delete precisely this test's UUID prefix, never another environment.
-        let mut list = w.bucket.list_objects_v2(Some(&w.creds));
-        list.with_prefix(format!("{scope}/"));
-        let data = w.http.get(list.sign(TTL)).send().await?.text().await?;
-        for item in ListObjectsV2::parse_response(&data).unwrap().contents {
-            assert!(item.key.starts_with(&format!("{scope}/")));
-            w.http
-                .delete(w.bucket.delete_object(Some(&w.creds), &item.key).sign(TTL))
-                .send()
-                .await?
-                .error_for_status()?;
+        let neighbor = format!("{scope}-other");
+        let key = format!("{neighbor}/runs/{last}/settings.json");
+        w.upload(&key, b"unrelated".to_vec()).await?;
+        assert!(w.purge(&scope, Some(first)).await.is_err());
+        assert!(r.available(&scope).await?.is_some());
+        assert!(w.purge(&scope, Some(last)).await? > 0);
+        assert_eq!(w.purge(&scope, Some(last)).await?, 0);
+        assert!(w.keys(&format!("{scope}/")).await?.is_empty());
+        assert!(r.read(&key, None).await?.is_some());
+        assert_eq!(w.purge(&neighbor, None).await?, 1);
+        for area in ["entry", "view", "db"] {
+            assert_eq!(reqwest::get(format!("{base}/{area}/")).await?.status(), 404);
         }
+        let list = reqwest::get(format!("{gateway}/_preview/list"))
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        assert!(
+            !list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["scope"] == scope)
+        );
+        directory.retain(|v| v != &entry);
+        w.sync_directory(&directory).await?;
         Ok(())
     }
 }

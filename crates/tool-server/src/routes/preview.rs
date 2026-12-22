@@ -2,7 +2,7 @@ use crate::{error::AppError, services::preview as service, state::AppState};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use cocos_build_lan_contract::preview::*;
 use serde::Deserialize;
@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/preview", get(dashboard).put(configure))
-        .route("/api/preview/branches", get(branches))
+        .route("/api/preview/branches", get(branches).post(add_branch))
+        .route("/api/preview/branches/{id}", delete(delete_branch))
         .route("/api/preview/channels", get(channels))
         .route("/api/preview/runs", post(enqueue))
         .route("/api/preview/runs/{id}/cancel", post(cancel))
@@ -33,6 +34,34 @@ struct Discovery {
     project_id: String,
     #[serde(default)]
     branch: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    revision: u64,
+}
+
+async fn add_branch(
+    State(s): State<AppState>,
+    Json(q): Json<AddBranch>,
+) -> Result<Json<Dashboard>, AppError> {
+    let _guard = s.restart_guard("添加预览分支");
+    service::add_branch(&s, q).await.map(Json)
+}
+async fn delete_branch(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Revision>,
+) -> Result<(), AppError> {
+    // Finish the confirmed cleanup even if the browser disconnects.
+    let active = s.operation().await?;
+    tokio::spawn(async move {
+        let _active = active;
+        let _guard = s.restart_guard("删除预览分支");
+        service::delete_branch(&s, &id, q.revision).await
+    })
+    .await
+    .map_err(|_| AppError::internal("预览清理中断，请重试删除"))?
 }
 
 async fn dashboard(State(s): State<AppState>) -> Result<Json<Dashboard>, AppError> {
@@ -84,7 +113,8 @@ fn environment<'a>(doc: &'a Dashboard, scope: &str) -> Result<&'a Environment, A
         .environments
         .iter()
         .find(|e| doc.catalog.scope(e).as_deref() == Some(scope))
-        .ok_or_else(|| AppError::not_found("预览环境不存在"))
+        .filter(|e| !doc.deleting.contains(&e.id))
+        .ok_or_else(|| AppError::not_found("预览分支不存在"))
 }
 /// Compare the most recently observed revisions, never infer commit counts
 /// from unequal Git IDs. Missing observations stay unknown.

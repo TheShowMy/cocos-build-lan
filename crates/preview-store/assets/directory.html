@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>游戏预览</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #f5f7fb; color: #152337; font: 14px/1.6 system-ui, "PingFang SC", sans-serif }
+    main { width: min(100% - 40px, 1010px); margin: clamp(32px, 7vh, 84px) auto }
+    header, .tools, .actions, .branch, h2, article { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+    header { justify-content: space-between; padding-bottom: 26px; border-bottom: 1px solid #dce3ec }
+    .tools { flex-wrap: nowrap }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: 28px; letter-spacing: .02em }
+    h2 { font-size: 17px; margin: 28px 0 12px }
+    h2 span { font-size: 12px; color: #53637a; padding: 0 7px; border-radius: 5px; background: #e4eaf3 }
+    p, time { color: #57677e }
+    input, button, a { border: 1px solid #d2dbe7; font: inherit; color: #2a405e; background: white; border-radius: 8px; padding: 7px 13px }
+    input { width: 255px; min-width: 0 }
+    button, a { cursor: pointer; text-decoration: none; white-space: nowrap }
+    button:hover, a:hover { border-color: #91ade2; background: #f3f7ff; color: #104daf }
+    a.play { background: #245bd5; border-color: #245bd5; color: white; font-weight: 600 }
+    a.play:hover { background: #1648b9 }
+    :focus-visible { outline: 3px solid #97b9ff; outline-offset: 2px }
+    article { justify-content: space-between; background: white; padding: 20px 22px; border: 1px solid #e0e6ef; border-radius: 12px; margin: 8px 0; box-shadow: 0 2px 3px #16345f05 }
+    .detail { min-width: 0; flex: 1 1 340px; overflow-wrap: anywhere }
+    .branch { gap: 9px; margin-bottom: 5px; font: 600 16px/1.6 ui-monospace, monospace }
+    .branch::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #109367 }
+    .meta { color: #57677e; display: flex; font-size: 13px; gap: 3px 15px; flex-wrap: wrap; font-variant-numeric: tabular-nums }
+    #message:not(:empty) { margin-top: 24px; text-align: center }
+    #fallback { margin-top: 18px; width: 100% }
+    #toast { position: fixed; bottom: 32px; left: 50%; transform: translateX(-50%); background: #142942; border-radius: 8px; padding: 9px 16px; color: white }
+    #toast:empty { display: none }
+    @media (max-width: 620px) {
+      main { width: calc(100% - 28px) }
+      .tools, .actions { width: 100%; gap: 7px }
+      .tools input { flex: 1 }
+      article { padding: 16px; gap: 15px }
+      .actions > * { flex: auto; padding: 7px; font-size: 13px; text-align: center }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>游戏预览</h1><p id="count" aria-live="polite">正在检查可用预览…</p></div>
+      <div class="tools">
+        <input id="search" aria-label="搜索项目、分支或版本" placeholder="搜索项目、分支或版本" type="search">
+        <button id="refresh">刷新列表</button>
+      </div>
+    </header>
+    <p id="message" role="status"></p>
+    <div id="groups"></div>
+    <input id="fallback" hidden readonly aria-label="请手动复制调试预览链接">
+    <div id="toast" role="status"></div>
+  </main>
+  <script>
+    const byId = id => document.getElementById(id);
+    let items = [], partial = false, toastTimer;
+    const create = (parent, tag, text, cls) => {
+      const el = document.createElement(tag);
+      if (text) el.textContent = text;
+      if (cls) el.className = cls;
+      parent.append(el);
+      return el;
+    };
+    async function copyLink(link) {
+      const field = byId('fallback');
+      let copied = false;
+      field.hidden = true;
+      try {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(link);
+          copied = true;
+        }
+      } catch {}
+      // The LAN gateway also supports browsers on plain HTTP.
+      if (!copied) {
+        field.value = link;
+        field.hidden = false;
+        field.select();
+        try { copied = document.execCommand('copy'); } catch {}
+        field.hidden = copied;
+      }
+      clearTimeout(toastTimer);
+      byId('toast').textContent = copied ? '已复制调试预览链接' : '请手动复制选中的链接';
+      toastTimer = setTimeout(() => byId('toast').textContent = '', 2200);
+    }
+    function render() {
+      const groups = new Map();
+      const query = byId('search').value.trim().toLowerCase();
+      const container = byId('groups');
+      container.replaceChildren();
+      let found = 0;
+      for (const item of items) {
+        const slug = item.scope.split('/')[0];
+        if (![item.project, slug, item.branch, item.version].some(s => s.toLowerCase().includes(query))) continue;
+        if (!groups.has(slug)) groups.set(slug, []);
+        groups.get(slug).push(item);
+        found++;
+      }
+      byId('count').textContent = groups.size + ' 个项目 · ' + found + ' 个可用预览';
+      byId('message').textContent = partial ? '部分预览暂时无法核实，请稍后刷新。' :
+        found ? '' : query ? '没有匹配的预览，试试其他关键词。' : '暂无已发布的预览。';
+      for (const rows of groups.values()) {
+        const section = create(container, 'section');
+        create(create(section, 'h2', rows[0].project), 'span', String(rows.length));
+        for (const row of rows) {
+          const card = create(section, 'article');
+          const detail = create(card, 'div', '', 'detail');
+          create(detail, 'div', row.branch, 'branch');
+          const meta = create(detail, 'div', '', 'meta');
+          create(meta, 'span', '游戏 ' + row.version);
+          create(meta, 'span', '资源 ' + row.resource);
+          const date = new Date(row.publishedAt);
+          if (row.publishedAt && !isNaN(date)) {
+            create(meta, 'time', '发布于 ' + date.toLocaleString('zh-CN', {hour12:false})).dateTime = date.toISOString();
+          }
+          const actions = create(card, 'div', '', 'actions');
+          const base = '/' + row.scope.split('/').map(encodeURIComponent).join('/') + '/';
+          for (const [area, label] of [['view', '进入游戏'], ['entry', '纯游戏预览'], ['db', '配置']]) {
+            const a = create(actions, 'a', label, area === 'view' ? 'play' : '');
+            a.href = base + area + '/';
+            if (area === 'view') a.title = '打开调试预览';
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+          }
+          const copy = create(actions, 'button', '复制链接');
+          copy.title = '复制调试预览链接';
+          copy.onclick = () => copyLink(location.origin + base + 'view/');
+        }
+      }
+    }
+    async function load() {
+      byId('refresh').disabled = true;
+      try {
+        const response = await fetch('/_preview/list', {cache:'no-store'});
+        if (!response.ok) throw Error();
+        ({items, partial} = await response.json());
+        render();
+      } catch {
+        byId('count').textContent = '无法获取预览列表';
+        byId('message').textContent = '请检查网络后刷新。';
+        byId('groups').replaceChildren();
+        items = [];
+      } finally { byId('refresh').disabled = false; }
+    }
+    byId('refresh').onclick = load;
+    byId('search').oninput = render;
+    load();
+  </script>
+</body>
+</html>
